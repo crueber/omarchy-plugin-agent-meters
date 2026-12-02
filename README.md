@@ -1,9 +1,9 @@
 # Agent Meters
 
 One Omarchy bar widget for every AI agent this machine actually uses.
-**OpenRouter, OpenCode, Grok, Codex and Claude** each keep their own mark and
-their own limit meters; an agent you have no plan, key or usage for simply
-stays out of the bar. That is also the default bar order.
+**OpenRouter, OpenCode, Grok, Codex, Claude and Antigravity** each keep their
+own mark and their own limit meters; an agent you have no plan, key or usage
+for simply stays out of the bar. That is also the default bar order.
 
 ![Agent Meters in the Omarchy bar and its panel](preview.png)
 
@@ -12,8 +12,8 @@ account, workspace, spend, credits or usage figure is shown.
 
 Agent Meters is the unified successor to three separate widgets — [OpenRouter
 Usage](#predecessors), [OpenCode Go Usage](#predecessors) and [Grok
-Usage](#predecessors) — with Codex and Claude added. The individual plugins
-remain available if you prefer one agent per widget.
+Usage](#predecessors) — with Codex, Claude and Antigravity added. The
+individual plugins remain available if you prefer one agent per widget.
 
 ## Contents
 
@@ -43,6 +43,7 @@ remain available if you prefer one agent per widget.
 | **Grok** | Grok mark + weekly meter | Weekly or monthly plan limit, Grok Bot's separate weekly allowance, this week's local activity |
 | **Codex** | Codex mark + session/weekly meters | Session, weekly, code review, model-scoped allowances, a Business seat's spend cap |
 | **Claude** | Anthropic asterisk + up to three meters | Session (5-hour), weekly (7-day), Fable weekly |
+| **Antigravity** | Antigravity arch + session/weekly meters | Session (5-hour), weekly (7-day), third-party quota buckets when used |
 
 Every agent gets:
 
@@ -77,6 +78,8 @@ says. The bar only draws the agents that pass:
 - **Claude** — appears when Claude Code has a plan or limits. An expired
   sign-in still appears, labelled *Sign-in expired*, with the collector's hint
   to run `claude auth login`.
+- **Antigravity** — appears when Google Antigravity (IDE, Desktop App or CLI)
+  is running or has a saved OAuth sign-in on this machine.
 
 An agent with no plan, no key and no usage is left out rather than shown as an
 empty shell. Detection is per machine: a plugin copied to another computer
@@ -84,18 +87,18 @@ shows that computer's agents.
 
 ## Order, switches and dragging
 
-- **Default order:** OpenRouter, OpenCode, Grok, Codex, Claude. A saved
-  `providerOrder` wins; agents missing from it are appended in the default
-  order, so a newly supported agent appears without a settings edit.
+- **Default order:** OpenRouter, OpenCode, Grok, Codex, Claude, Antigravity. A
+  saved `providerOrder` wins; agents missing from it are appended in the
+  default order, so a newly supported agent appears without a settings edit.
 - **Drag to reorder:** grab an agent row by the `⠿` grip and drop it where you
   want it. A ghost follows the pointer, an accent line shows the insertion
   point, and the bar icons follow immediately. Dropping on the last row's lower
   half moves the agent to the end.
-- **Show switches:** in the panel's settings (the gear), every agent has a
-  switch, on by default. Turning one off keeps its row — and its limits — in
-  the agent list so you can read it or switch it back on, but removes its mark
-  and meters from the bar. The hero reports how many agents are hidden, and an
-  all-hidden bar says so in its tooltip.
+- **Show switches:** in the panel's settings (the gear), every detected agent
+  has a switch, on by default. Turning one off removes it from both the bar and
+  the main dropdown panel to save space; re-enable any hidden agent from
+  Settings. The hero reports how many agents are hidden, and if every detected
+  agent is switched off, the panel offers an **Open Settings…** button.
 - Both controls write the same widget settings the settings page exposes
   (`providerOrder`, `show<Agent>`), so the panel and `shell.json` never drift.
 
@@ -214,61 +217,56 @@ environment.
 
 ### OpenCode
 
-The numbers come from the local OpenCode service — no second login, no key to
-paste:
+The collector asks OpenCode's service directly first, using the active
+`opencode` sign-in already saved in `~/.local/share/opencode/opencode.db`
+(read-only via `sqlite3 -readonly -json`, never renewed): `GET
+https://opencode.ai/zen/go/v1/usage` and
+`GET {server}/api/policies/current-budgets` (refusing any host other than
+`opencode.ai`). On a normal refresh no `opencode` process is started.
 
-```bash
-opencode api GET /api/experimental/usage/limits
-```
+When the direct path cannot be used (missing or expired sign-in), it falls back
+to `opencode api --standalone GET /api/experimental/usage/limits` — a private
+server that exits with the request — and only talks to the shared service if
+`opencode service status` confirms it is already running.
 
-That endpoint reports the Go allowance and Console budgets of the workspace
-your installed OpenCode is signed in to. If the background service is not
-running, the collector retries once with `--standalone`, which starts a private
-server for that request and reads the same credentials.
-
-The widget shows the 5-hour session, weekly and monthly windows, any Console
-budgets, and today's prompts/tokens from the local OpenCode record. The
-endpoint is experimental, so a future OpenCode release may change its shape.
+The widget shows the 5-hour session, weekly and monthly windows (honouring
+`rate-limited` status), any Console budgets, and today's prompts/tokens from
+the local OpenCode record or `opencode.db`.
 
 ### Grok
 
-There is no API key, no network request and no second login. The installed Grok
-CLI asks its background service for billing data when a session starts and
-writes the answer to:
-
-```text
-~/.grok/logs/unified.jsonl
-```
-
-The widget reads that snapshot and sums the numeric per-turn ledgers under
-`~/.grok/sessions/<workspace>/<session>/usage.json` for local activity.
+The collector asks Grok's billing service directly first
+(`GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`) using the
+saved sign-in in `~/.grok/auth.json` (read-only, never renewed) and takes the
+plan label and client version from the newest billing line in
+`~/.grok/logs/unified.jsonl`. When the direct path cannot be used (missing or
+expired token), it falls back to that log snapshot. Per-turn ledgers under
+`~/.grok/sessions/<workspace>/<session>/usage.json` supply local activity.
 
 **Grok Bot** has a separate weekly allowance. Its desktop app caches the reading
 under `~/.config/Grok Bot/sand-client-persistence/*.blob`; the widget reads the
 newest small JSON blob for `percentUsed` and `nextResetMs`. Open Grok Bot to
-refresh that cache. The blob is read locally; no token or session cookie is
-touched. A Bot reading past its expiry is shown as stale with an em dash.
+refresh that cache. A Bot reading past its expiry is shown as stale with an em
+dash.
 
-Grok Bot on its own is enough: without the Grok CLI, Grok still appears with
-both meters — the plan's **Weekly limit** (empty, since only the CLI reports it)
-and **Grok Bot weekly** — with the plan label taken from the Bot's reading.
-
-Grok only updates its snapshot when a Grok session runs — also the only time
-your allowance can change — so run `grok` once (and open `/usage` if this is the
-first time) to create the first snapshot. The panel footer says how old the
-reading is.
+Grok Bot on its own is enough: without a Grok CLI snapshot, Grok shows **Grok
+Bot weekly** alone (with the plan label from the Bot's reading), without
+fabricating an empty 0% weekly row.
 
 ### Codex
 
-Codex limits come from the Codex app-server RPC (`account/rateLimits/read`)
-through Omarchy's Codex collector, which owns the OAuth refresh and its own
-cache. The widget reads the display-ready result:
+The collector asks Codex's usage endpoint directly first
+(`GET https://chatgpt.com/backend-api/wham/usage`) using the ChatGPT sign-in
+saved in `$CODEX_HOME/auth.json` (file store, unexpired JWT, read-only, never
+renewed). When that cannot be used, it falls back to Omarchy's
+`omarchy-agent-usage-codex --limits-only` (Codex app-server RPC). Both paths
+produce the same rows:
 
 - the general **session** and **weekly** windows;
 - **code-review** windows when the account has them;
 - a **model's own allowance**, titled with its model (`o3 Weekly`), kept as a
   separate row;
-- a Business seat's **spend cap** when that is what the app-server reports.
+- a Business seat's **spend cap** when that is what the service reports.
 
 An API-key sign-in has no plan limits and stays out of the bar. Run
 `codex login` to use a subscription plan.
@@ -285,8 +283,33 @@ short-lived cache and its account selection:
   against, shown as its own bar and row.
 
 An expired sign-in keeps the agent in the bar with *Sign-in expired* and the
-collector's `claude auth login` hint. A machine with several Claude accounts
-uses the active account's numbers.
+collector's `claude auth login` hint (preserving previous limits marked stale).
+A machine with several Claude accounts uses the active account's numbers.
+
+### Antigravity
+
+Google Antigravity (IDE, Desktop App and CLI) is read in three tiers:
+
+1. **Running local language server:** discovers a running `language_server` via
+   `ps` and Linux `/proc` socket inspection (sockets only) and calls its
+   loopback (`127.0.0.1`) Connect-RPC (`GetUserStatus`,
+   `RetrieveUserQuotaSummary`, `GetCommandModelConfigs`).
+2. **Read-only OAuth fallback:** when no local server answers and Antigravity
+   is installed, reads the Secret Service item (`service=gemini
+   username=antigravity`, unwrapping `go-keyring-base64:` and hex blobs) or
+   local `antigravity-oauth-token` / `oauth_creds.json` under
+   `~/.gemini/antigravity-cli` / `~/.gemini/antigravity` (or `antigravityHome`
+   / `ANTIGRAVITY_HOME`; later expiry wins) and queries
+   `https://daily-cloudcode-pa.googleapis.com` with
+   `User-Agent: antigravity/acp/2.0.0`. Primary **Gemini Models** buckets map
+   to **Session (5-hour)** (`5h`) and **Weekly (7-day)** (`7d`); untouched 0%
+   third-party (`Claude & GPT`) buckets are omitted when the primary limits are
+   present, and disabled buckets count as used up (100%, limited).
+3. **`agy` CLI fallback when paused:** only when the saved sign-in is lapsed
+   but renewable (*Limits paused*), runs `agy -p /usage --output-format json`
+   (a client command that uses no model turn) in an empty temporary directory
+   at most once every 10 minutes, then re-reads the sign-in in case `agy`
+   renewed it. A missing or refused sign-in never starts `agy`.
 
 ## How it fetches
 
@@ -296,23 +319,28 @@ source, and the collector normalizes them into the same shape:
 | Agent | Source |
 | --- | --- |
 | OpenRouter | Management key (`OPENROUTER_MANAGEMENT_KEY`, `secret-tool`, or the `0600` key file): `/api/v1/keys`, `/api/v1/credits`, `/api/v1/analytics/meta`, `POST /api/v1/analytics/query`. Otherwise `OPENROUTER_API_KEY`, OpenCode `auth.json`, or `opencode auth export`; then `/api/v1/key` and `/api/v1/credits` |
-| OpenCode | `opencode api GET /api/experimental/usage/limits` (retries `--standalone`) |
-| Grok | `scripts/grok.js` over `~/.grok`, plus the Grok Bot app cache; falls back to Omarchy's `grok.json` record |
-| Codex | `omarchy-agent-usage-codex --limits-only`, falling back to `~/.local/state/omarchy/agents/usage/codex.json` |
+| OpenCode | Direct: `opencode.db` sign-in → `opencode.ai/zen/go/v1/usage` + Console budgets; fallback: `opencode api --standalone GET /api/experimental/usage/limits` (and plain `api` only if `opencode service status` reports it running) |
+| Grok | Direct: `~/.grok/auth.json` → `cli-chat-proxy.grok.com/v1/billing?format=credits` (tier/version from newest log line); fallback: `scripts/grok.js` over `~/.grok`, Grok Bot cache, Omarchy `grok.json` |
+| Codex | Direct: `$CODEX_HOME/auth.json` → `chatgpt.com/backend-api/wham/usage`; fallback: `omarchy-agent-usage-codex --limits-only` and `~/.local/state/omarchy/agents/usage/codex.json` |
 | Claude | `omarchy-agent-usage-claude --limits-only`, falling back to `~/.local/state/omarchy/agents/usage/claude.json` |
+| Antigravity | Local `language_server` loopback Connect-RPC → read-only OAuth (`secret-tool` / `antigravity-oauth-token` / `oauth_creds.json`) against `daily-cloudcode-pa.googleapis.com` → `agy -p /usage` when *Limits paused* (≤ once per 10 min) |
 
 Schedule and caching:
 
 - Automatic refresh: `refreshIntervalSec`, default **5 minutes** (60–3600).
-- Manual refresh (middle click, `r`, IPC): at most once every **30 seconds**.
+- Manual refresh (Refresh button, middle click, `r`, IPC): at most once every
+  **30 seconds**, tracked separately from automatic polls so a background poll
+  never blocks a manual click. The Refresh button visibly disables during
+  cooldown.
 - Failed reads back off from **1 minute up to 10 minutes**.
 - The last good result is cached at `~/.cache/agent-meters/usage.json` and
   painted immediately on shell restart; the cache waits out the rest of the
   refresh interval instead of re-reading.
 - One bar surface exists per monitor, but only an elected leader fetches; the
   others consume the published result.
-- A failed provider keeps its last good numbers and gains an error. One
-  endpoint being down never blanks the other agents.
+- A failed provider keeps its last good numbers and gains an error; a paused or
+  expired read keeps previous limits marked stale. One endpoint being down
+  never blanks the other agents.
 
 Claude and Codex collectors are invoked from the login-shell PATH. Set
 `nodeCommand`, `opencodeCommand`, `codexCommand` or `claudeCommand` if your
@@ -380,7 +408,8 @@ with `omarchy restart shell`.
     (`opencode auth list`);
   - Grok CLI with an existing login and at least one session;
   - Codex CLI signed in to a subscription plan (`codex login`);
-  - Claude Code signed in (`omarchy agent account list claude`).
+  - Claude Code signed in (`omarchy agent account list claude`);
+  - Google Antigravity (IDE, Desktop App or `agy` CLI) running or signed in.
 
 No elevated privileges, no extra services and no daemon of its own.
 
@@ -430,9 +459,10 @@ panel and the widget settings UI never drift.
 | `showOpenrouter` | `true` | Show OpenRouter in the bar |
 | `showOpencode` | `true` | Show OpenCode in the bar |
 | `showGrok` | `true` | Show Grok in the bar |
-| `showCodex` | `true` | Show Codex in the bar |
-| `showClaude` | `true` | Show Claude in the bar |
-| `providerOrder` | `""` | Drag-and-drop order, comma-separated ids; empty uses OpenRouter, OpenCode, Grok, Codex, Claude |
+| `showCodex` | `true` | Show Codex in the bar and panel |
+| `showClaude` | `true` | Show Claude in the bar and panel |
+| `showAntigravity` | `true` | Show Antigravity in the bar and panel |
+| `providerOrder` | `""` | Drag-and-drop order, comma-separated ids; empty uses OpenRouter, OpenCode, Grok, Codex, Claude, Antigravity |
 | `refreshIntervalSec` | `300` | Refresh interval (60–3600) |
 | `warnPercent` | `70` | Warning threshold |
 | `criticalPercent` | `90` | Critical threshold |
@@ -442,6 +472,7 @@ panel and the widget settings UI never drift.
 | `authFile` | `""` | Optional OpenCode 1 auth file for the OpenRouter key |
 | `grokHome` | `""` | Optional Grok home; default `$GROK_HOME` or `~/.grok` |
 | `botHome` | `""` | Optional Grok Bot cache directory |
+| `antigravityHome` | `""` | Optional Antigravity home; default `$ANTIGRAVITY_HOME`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity` |
 | `opencodeCommand` | `""` | Optional path to `opencode` |
 | `codexCommand` | `""` | Optional path to `omarchy-agent-usage-codex` |
 | `claudeCommand` | `""` | Optional path to `omarchy-agent-usage-claude` |
@@ -477,15 +508,19 @@ and asks analytics for the new window on the next allowed refresh.
   the IPC output, the collector's JSON or the logs. The only place to type one
   is the panel's masked key field, which hands it to
   `scripts/set-management-key.sh` on stdin and clears it immediately.
-- **Local reads:** `~/.grok`, the Grok Bot app cache, OpenCode's local API,
-  OpenCode's credential export, and Omarchy's usage records. The Grok helper
-  never opens `~/.grok/auth.json`.
-- **Network reads by this plugin:** OpenRouter's `/api/v1/key` and
-  `/api/v1/credits`, and with a management key `/api/v1/keys`,
-  `/api/v1/analytics/meta` and `POST /api/v1/analytics/query` (at most once a
-  month for a good answer). Claude's OAuth probe and Codex's app-server RPC are
-  performed by Omarchy's own collectors, under their caching and rate-limit
-  handling.
+- **Local reads:** `~/.grok` (including `auth.json` read-only for the direct
+  billing call), the Grok Bot app cache, `$CODEX_HOME/auth.json` and
+  `config.toml` (read-only), OpenCode's `opencode.db` (read-only via `sqlite3`)
+  and local CLI fallback, Antigravity's running `language_server` on
+  `127.0.0.1` and read-only OAuth store (`secret-tool` /
+  `antigravity-oauth-token` / `oauth_creds.json`), and Omarchy's usage records.
+- **Network reads by this plugin:** every authenticated HTTPS request is
+  checked against a fixed exact-host allowlist (`openrouter.ai`,
+  `api.anthropic.com`, `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
+  `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`) and
+  refused for any other host. Saved agent sign-ins are strictly read-only and
+  are never renewed. Claude's OAuth probe and Codex's fallback app-server RPC
+  are performed by Omarchy's own collectors.
 - **Cache:** `~/.cache/agent-meters/usage.json` in a mode-`0700` directory. It
   holds displayed numbers, reset times, the masked OpenRouter key label, and
   the OpenRouter cycle history and analytics average. With a management key it
@@ -518,6 +553,7 @@ empty, check the show switches — the hero reports hidden agents.
 | Grok | `~/.grok/logs/unified.jsonl` exists; run `grok` once and open `/usage` |
 | Codex | `codex login`; an API-key sign-in intentionally has no plan limits |
 | Claude | `omarchy agent account list claude`; run `claude auth login` if expired |
+| Antigravity | Open Antigravity or sign in with `agy` / `antigravity`; set `antigravityHome` if credentials live outside `~/.gemini/antigravity*` |
 
 **Claude says "Sign-in expired".** Run `claude auth login` (or start Claude
 Code) and refresh. The agent stays visible so the meters return as soon as the
@@ -630,11 +666,12 @@ manifest.json          plugin id, bar-widget entry point, settings schema
 Panel.qml              bar chips, unified panel, fetch/cache lifecycle
 ProviderMark.qml       resolves and themes marks/<Provider>Mark.qml
 Model.js               pure parsing, windows, state, cache, poll coordination
-marks/                 monochrome vector marks (OpenRouter, OpenCode, Grok, Codex, Claude)
-scripts/collect.js     one collector, five provider sources
+marks/                 monochrome vector marks (OpenRouter, OpenCode, Grok, Codex, Claude, Antigravity)
+scripts/collect.js     one collector, six provider sources (direct-first + fallbacks)
 scripts/grok.js        Grok log/session/Bot reader
+scripts/antigravity.js Antigravity local server, Cloud Code OAuth and agy CLI collector
 scripts/set-management-key.sh  store/remove the OpenRouter management key (stdin only)
-scripts/test-https-stub.js     offline OpenRouter answers for the collector tests
+scripts/test-https-stub.js     offline HTTPS answers for the collector tests
 scripts/install.sh     deploy to the live plugin directory
 scripts/validate.sh    manifest + files + tests + omarchy plugin validate
 ```
@@ -650,19 +687,19 @@ This repository ships one installer and no screenshot or demo-capture script.
   build step, and writes nowhere else.
 - **No remote build.** The documented install is `omarchy plugin add`; the
   plugin does not fetch or execute code from the network.
-- **Local executables.** Runtime reads use only `node`, `opencode`,
+- **Local executables.** Runtime reads use only `node`, `sqlite3`, `ps`,
+  `opencode`, `agy` (only when Antigravity's sign-in is lapsed & renewable),
   `omarchy-agent-usage-claude` and `omarchy-agent-usage-codex` (each
-  configurable), and `secret-tool lookup service agent-meters account
-  openrouter-management` (from `libsecret`, 3-second timeout; skipped when not
-  installed), plus the local files described above. The optional
-  `scripts/set-management-key.sh` helper, run only by the user, calls
+  configurable), and `secret-tool lookup` (from `libsecret`, 3-second timeout;
+  skipped when not installed), plus the local files described above. The
+  optional `scripts/set-management-key.sh` helper, run only by the user, calls
   `secret-tool store|clear` and writes nothing but
   `~/.local/share/agent-meters/openrouter-management-key`.
-- **Network.** Only `https://openrouter.ai`: `/api/v1/key` and
-  `/api/v1/credits`, and with a management key `/api/v1/keys`,
-  `/api/v1/analytics/meta` and `POST /api/v1/analytics/query`, always with the
-  key in an HTTPS header. Claude's and Codex's probes belong to Omarchy's
-  collectors.
+- **Network.** Only the fixed HTTPS allowlist (`openrouter.ai`,
+  `api.anthropic.com`, `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
+  `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`), always
+  with credentials only in an HTTPS `Authorization` header, plus loopback
+  `127.0.0.1` Connect-RPC to a running local Antigravity `language_server`.
 - **Previews.** `preview.png` and `screenshots/bar.png` are composed offline
   from a synthetic fixture. No real key, account, workspace, spend, credits or
   usage appears. There is no demo or capture script to run, and therefore no
@@ -672,11 +709,11 @@ This repository ships one installer and no screenshot or demo-capture script.
 
 - **Plugin id:** `crueber.agent-meters`
 - **Name:** Agent Meters
-- **Version:** 1.2.0
+- **Version:** 1.3.0
 - **Kind:** `bar-widget` (`Panel.qml`)
 - **Category:** AI
 - **Aliases:** `agent-meters`, `agents`, `ai-agents`, `openrouter`, `opencode`,
-  `grok`, `codex`, `claude`
+  `grok`, `codex`, `claude`, `antigravity`
 - **Default section:** `right`
 - **IPC target:** `agent-meters`
 - **Licence:** MIT
@@ -689,6 +726,6 @@ This repository ships one installer and no screenshot or demo-capture script.
 
 MIT. Claude and Anthropic are trademarks of Anthropic; Codex and OpenAI are
 trademarks of OpenAI; Grok and xAI are trademarks of their respective owner;
-OpenCode and OpenRouter are trademarks of their respective owners. The marks
-in this repository are traced monochrome geometry used only to identify the
-service each meter belongs to.
+Google and Antigravity are trademarks of Google; OpenCode and OpenRouter are
+trademarks of their respective owners. The marks in this repository are traced
+monochrome geometry used only to identify the service each meter belongs to.

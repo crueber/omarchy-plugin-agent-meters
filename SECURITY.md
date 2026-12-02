@@ -21,46 +21,78 @@ Omarchy marketplace, and review changes like any other shell plugin.
   Secret Service (`secret-tool lookup service agent-meters account
   openrouter-management`), or
   `${XDG_DATA_HOME:-~/.local/share}/agent-meters/openrouter-management-key`.
-- OpenCode's local API through the `opencode` CLI.
-- `~/.grok` billing logs and per-turn session ledgers, and the Grok Bot app's
-  small cached JSON blob. `~/.grok/auth.json` is never opened.
+- OpenCode's SQLite store (`opencode.db`, read-only via `sqlite3 -readonly
+  -json`) for the active `opencode` sign-in and today's prompt/token counts,
+  and as fallback OpenCode's local API through `opencode api --standalone`
+  (or `opencode api` only when `opencode service status` says it is already
+  running).
+- `~/.grok/auth.json` (read-only: `key`, `expires_at` and `user_id` of the
+  `https://auth.x.ai` entry for the direct billing call), `~/.grok` billing
+  logs and per-turn session ledgers, and the Grok Bot app's small cached JSON
+  blob.
+- `$CODEX_HOME/auth.json` and `config.toml` (read-only: file-stored ChatGPT
+  access token and account ID for the direct usage call), and as fallback
+  `omarchy-agent-usage-codex` / `~/.local/state/omarchy/agents/usage/codex.json`.
 - Omarchy's display-ready agent records under
   `~/.local/state/omarchy/agents/usage/`, and the output of
-  `omarchy-agent-usage-claude` / `omarchy-agent-usage-codex`.
+  `omarchy-agent-usage-claude`.
+- Google Antigravity: running `language_server` processes via `ps` and Linux
+  `/proc` socket inspection (sockets only; loopback `127.0.0.1` Connect-RPC);
+  when not running, read-only OAuth credentials from the Secret Service
+  (`service=gemini username=antigravity`) or `antigravity-oauth-token` /
+  `oauth_creds.json` under `~/.gemini/antigravity*` (`ANTIGRAVITY_HOME` /
+  `antigravityHome`); and only when that sign-in is lapsed but renewable
+  (*Limits paused*), `agy -p /usage --output-format json` in an empty temporary
+  directory at most once every 10 minutes.
 
 No prompt text, response text, session content, or account identity is read
-into the widget's cache or displayed.
+into the widget's cache or displayed. Saved agent tokens are strictly
+read-only and are never refreshed or written back.
 
 ## Network access
 
-This plugin talks only to `https://openrouter.ai` (the host is fixed in the
-code, not configurable):
+Every HTTPS request carrying an `Authorization` header is checked against a
+fixed exact-host allowlist (`USAGE_HOSTS` in `scripts/collect.js`; HTTPS only,
+default port 443, no userinfo, no redirects) and refused for any other host:
 
-- per-key mode: `GET /api/v1/key` and `GET /api/v1/credits` (optional);
-- with a management key: `GET /api/v1/keys?offset=N` (at most 10 pages),
-  `GET /api/v1/credits`, and for the usage meter's baseline
-  `GET /api/v1/analytics/meta` and `POST /api/v1/analytics/query` — the latter
-  two at most once per month and averaging window for a good answer, at most
-  once a day after a failed one, and never when `openrouterAverageMonths` is 0.
+- `https://openrouter.ai`: per-key `GET /api/v1/key` and `GET /api/v1/credits`
+  (optional); management-key `GET /api/v1/keys?offset=N` (at most 10 pages),
+  `GET /api/v1/credits`, and `GET /api/v1/analytics/meta` + `POST
+  /api/v1/analytics/query` (at most once per month and averaging window for a
+  good answer, at most once a day after a failed one, and never when
+  `openrouterAverageMonths` is 0).
+- `https://chatgpt.com`: `GET /backend-api/wham/usage` (Codex direct read with
+  the saved ChatGPT access token).
+- `https://cli-chat-proxy.grok.com`: `GET /v1/billing?format=credits` (Grok
+  direct read with the saved CLI token).
+- `https://opencode.ai`: `GET /zen/go/v1/usage` and
+  `GET /console/api/policies/current-budgets` (OpenCode direct read with the
+  saved sign-in; any non-`opencode.ai` server address in `opencode.db` is
+  refused).
+- `https://daily-cloudcode-pa.googleapis.com` (and `cloudcode-pa.googleapis.com`
+  in the allowlist): `POST /v1internal:{loadCodeAssist,retrieveUserQuotaSummary,
+  fetchAvailableModels,retrieveUserQuota}` (Antigravity read-only OAuth
+  fallback).
+- Loopback `127.0.0.1` only: Connect-RPC POST to a running local Antigravity
+  `language_server` (self-signed TLS accepted strictly for `127.0.0.1`).
 
-Every request carries the key only in an HTTPS `Authorization` header, has a
-15-second timeout inside an overall 45-second budget, and its response is
-capped at 1 MB; request bodies are capped at 4 KB and built only from a
-validated metric name and dates. Claude's OAuth usage
-probe and Codex's app-server RPC are made by Omarchy's own collectors, with
-their caching and rate-limit handling; the plugin only runs those commands.
+Every HTTPS request has a 15-second timeout, a 1 MB response cap, and a 16 KB
+request-body cap (4 KB for OpenRouter analytics), and scrubs credentials from
+any transport error. Claude's OAuth usage probe and Codex's fallback app-server
+RPC are made by Omarchy's own collectors.
 
 There is no telemetry and no analytics.
 
 ## Secrets
 
-- Keys are never printed, cached in the widget's cache, written to
-  `shell.json`, or passed on a command line.
-- The OpenRouter key is re-read at request time and dropped after the request.
-- The cache at `~/.cache/agent-meters/usage.json` contains displayed numbers,
-  reset times, the masked OpenRouter key label, the OpenRouter cycle history
-  and analytics average, and — with a management key — each listed key's name,
-  monthly spend and limit. It is created in a mode-`0700` directory.
+- Keys and tokens are never printed, renewed, cached in the widget's cache,
+  written to `shell.json`, or passed on a command line.
+- Saved tokens are re-read at request time and dropped after the request.
+- The cache at `~/.cache/agent-meters/usage.json` (and the non-secret
+  `~/.cache/agent-meters/antigravity-cli.json` 10-minute cooldown memo) sits in
+  a mode-`0700` directory and contains only displayed numbers, reset times, the
+  masked OpenRouter key label, OpenRouter cycle history/analytics average, and
+  (with a management key) listed key names, spend and limits.
 
 ### The OpenRouter management key
 

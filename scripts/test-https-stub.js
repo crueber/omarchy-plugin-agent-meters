@@ -1,14 +1,14 @@
 'use strict'
 
 // Test-only preload (`node -r ./scripts/test-https-stub.js collect.js`): replaces
-// https.request/https.get with canned openrouter.ai answers so the collector
-// tests never touch the network. Not shipped by install.sh.
+// https.request/https.get with canned HTTPS answers so the collector tests
+// never touch the network. Not shipped by install.sh.
 //
-//   STUB_ROUTES  JSON file: { "GET https://…": { status, body } | { fail: "message" } }
+//   STUB_ROUTES  JSON file: { "GET https://…": { status, body, headers? } | { fail: "message" } }
 //                ("POST https://…" for POST); an unknown route fails like a
 //                network error.
 //   STUB_LOG     file that receives one JSON line per request:
-//                { method, url, authorization, contentType, body }
+//                { method, url, authorization, contentType, headers, body }
 //   STUB_NOW     optional fixed Date.now() in epoch ms.
 
 const EventEmitter = require('events')
@@ -28,6 +28,14 @@ function headerValue(headers, name) {
     if (key.toLowerCase() === name) return String(headers[key])
   }
   return ''
+}
+
+function lowerHeaders(headers) {
+  const out = {}
+  for (const key of Object.keys(headers || {})) {
+    out[key.toLowerCase()] = String(headers[key])
+  }
+  return out
 }
 
 function request(url, options, callback) {
@@ -51,10 +59,11 @@ function request(url, options, callback) {
         url: target,
         authorization: headerValue(options.headers, 'authorization'),
         contentType: headerValue(options.headers, 'content-type'),
+        headers: lowerHeaders(options.headers),
         body: body
       }) + '\n')
     }
-    const route = new URL(target).hostname === 'openrouter.ai' ? routes[method + ' ' + target] : null
+    const route = routes[method + ' ' + target] || null
     setImmediate(function() {
       if (destroyed) return
       if (!route || route.fail) {
@@ -63,6 +72,7 @@ function request(url, options, callback) {
       }
       const res = new EventEmitter()
       res.statusCode = route.status
+      res.headers = route.headers || {}
       callback(res)
       res.emit('data', Buffer.from(typeof route.body === 'string' ? route.body : JSON.stringify(route.body)))
       res.emit('end')

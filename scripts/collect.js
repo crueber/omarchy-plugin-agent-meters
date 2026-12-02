@@ -19,11 +19,90 @@ const { execFileSync } = require('child_process')
 const fs = require('fs')
 const https = require('https')
 const path = require('path')
+const grokHelper = require('./grok.js')
+const antigravityHelper = require('./antigravity.js')
 
 const MAX_BODY = 1024 * 1024
+const MAX_HTTP_REQUEST_BODY = 16 * 1024
 const HTTP_TIMEOUT_MS = 15000
 const EXEC_TIMEOUT_MS = 25000
 const MAX_EXEC_BUFFER = 8 * 1024 * 1024
+const COLLECTOR_USER_AGENT = 'omarchy-agent-meters/1.3'
+const DIRECT_EXPIRY_MARGIN_MS = 60000
+
+// The only hosts that may receive an agent's saved sign-in or key: exact host
+// match, HTTPS, default port, no user info. Enforced on every HTTPS request
+// carrying an Authorization header, so a server address read from a file
+// (such as OpenCode's console server) can never carry a token anywhere else.
+const USAGE_HOSTS = new Set([
+  'openrouter.ai',
+  'api.anthropic.com',
+  'chatgpt.com',
+  'cli-chat-proxy.grok.com',
+  'opencode.ai',
+  'cloudcode-pa.googleapis.com',
+  'daily-cloudcode-pa.googleapis.com'
+])
+
+function isAllowedUsageHost(urlString) {
+  let u
+  try {
+    u = new URL(urlString)
+  } catch (e) {
+    return false
+  }
+  if (u.protocol !== 'https:') return false
+  if (u.username || u.password) return false
+  if (u.port && u.port !== '443') return false
+  return USAGE_HOSTS.has(u.hostname.toLowerCase())
+}
+
+function carriesCredentials(headers) {
+  if (!headers || typeof headers !== 'object') return false
+  return Object.keys(headers).some(function(k) { return k.toLowerCase() === 'authorization' })
+}
+
+function expandHome(value) {
+  const raw = String(value || '').trim()
+  const home = process.env.HOME || ''
+  if (raw === '~') return home
+  if (raw.indexOf('~/') === 0 && home) return path.join(home, raw.slice(2))
+  return raw
+}
+
+function readJsonBounded(file, maxBytes) {
+  try {
+    const stat = fs.statSync(file)
+    if (!stat.isFile() || stat.size <= 0 || stat.size > (maxBytes || MAX_BODY)) return null
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch (e) {
+    return null
+  }
+}
+
+function nonEmpty(value) {
+  return typeof value === 'string' && value !== '' ? value : ''
+}
+
+function jwtExpiryMs(token) {
+  if (typeof token !== 'string') return 0
+  const parts = token.split('.')
+  if (parts.length !== 3 || !parts[1]) return 0
+  try {
+    let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    while (b64.length % 4 !== 0) b64 += '='
+    const payload = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'))
+    const exp = payload && typeof payload === 'object' ? number(payload.exp) : null
+    return exp !== null && exp > 0 ? Math.round(exp * 1000) : 0
+  } catch (e) {
+    return 0
+  }
+}
+
+function headerSafe(value) {
+  const s = text(value, 80)
+  return s !== '' && /^[A-Za-z0-9._+-]+$/.test(s) ? s : ''
+}
 
 function argValue(name) {
   const i = process.argv.indexOf(name)
@@ -188,11 +267,230 @@ function collectClaude() {
 
 // -------------------------------------------------------------------- Codex
 
-// Codex's windows come from its app-server RPC through Omarchy's collector.
-// The general windows are titled "Session"/"Weekly" (or "5h window"), a
-// model's own allowance carries its name ("o3 Weekly"), and a Business seat
-// can report a "Spend limit" instead.
+// Codex direct-first: `GET https://chatgpt.com/backend-api/wham/usage` with
+// the ChatGPT sign-in Codex saved in `$CODEX_HOME/auth.json` (read-only, never
+// renewed). Falls back to Omarchy's `omarchy-agent-usage-codex --limits-only`
+// (app-server RPC) and `~/.local/state/omarchy/agents/usage/codex.json`.
+const CODEX_USAGE_ENDPOINT = 'https://chatgpt.com/backend-api/wham/usage'
 const CODEX_BASE_ORDER = { session: 0, weekly: 1, review: 2, spend: 3, monthly: 4, other: 5 }
+const CODEX_PLAN_NAMES = {
+  free: 'Free',
+  go: 'Go',
+  plus: 'Plus',
+  pro: 'Pro 200',
+  prolite: 'Pro 100',
+  promax: 'Pro 500',
+  team: 'Business',
+  self_serve_business_usage_based: 'Business',
+  self_serve_business_prolite: 'Business Premium',
+  business: 'Enterprise',
+  enterprise_cbp_automation: 'Enterprise (Automation)',
+  enterprise_cbp_usage_based: 'Enterprise',
+  ent26: 'Enterprise',
+  enterprise: 'Enterprise',
+  edu: 'Edu',
+  edu_plus: 'Edu Plus',
+  edu_pro: 'Edu Pro'
+}
+
+function codexPlanName(plan) {
+  const key = String(plan || '')
+  if (!key) return ''
+  return CODEX_PLAN_NAMES[key] || key.replace(/_/g, ' ')
+}
+
+function codexHome() {
+  const env = nonEmpty(process.env.CODEX_HOME)
+  if (env) return expandHome(env)
+  const home = process.env.HOME || ''
+  return home ? path.join(home, '.codex') : ''
+}
+
+function codexCredentialStore(homeDir) {
+  if (!homeDir) return 'file'
+  const file = path.join(homeDir, 'config.toml')
+  if (!fs.existsSync(file)) return 'file'
+  let raw = ''
+  try {
+    const stat = fs.statSync(file)
+    if (!stat.isFile() || stat.size > MAX_BODY) return 'unreadable'
+    raw = fs.readFileSync(file, 'utf8')
+  } catch (e) {
+    return 'unreadable'
+  }
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.indexOf('[') === 0) break
+    if (line.indexOf('cli_auth_credentials_store') !== 0) continue
+    const eq = line.indexOf('=')
+    if (eq < 0) continue
+    if (line.slice(0, eq).trim() !== 'cli_auth_credentials_store') continue
+    const rhs = line.slice(eq + 1).trim()
+    let val = ''
+    if (rhs[0] === '"' || rhs[0] === "'") {
+      const end = rhs.indexOf(rhs[0], 1)
+      val = end > 0 ? rhs.slice(1, end) : rhs.slice(1)
+    } else {
+      const hash = rhs.indexOf('#')
+      val = hash >= 0 ? rhs.slice(0, hash) : rhs
+    }
+    val = val.trim()
+    return val === '' || val === 'file' ? 'file' : 'other'
+  }
+  return 'file'
+}
+
+function codexApiKeyLogin(auth) {
+  if (nonEmpty(process.env.CODEX_ACCESS_TOKEN)) return false
+  if (!auth || typeof auth !== 'object') return false
+  if (auth.auth_mode !== undefined && auth.auth_mode !== null) {
+    return auth.auth_mode === 'apikey'
+  }
+  return typeof auth.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY !== ''
+}
+
+function codexDirectCredentials(now) {
+  if (nonEmpty(process.env.CODEX_ACCESS_TOKEN)) return null
+  const homeDir = codexHome()
+  if (!homeDir || codexCredentialStore(homeDir) !== 'file') return null
+  const auth = readJsonBounded(path.join(homeDir, 'auth.json'), MAX_BODY)
+  if (!auth || typeof auth !== 'object' || codexApiKeyLogin(auth)) return null
+  const tokens = auth.tokens && typeof auth.tokens === 'object' ? auth.tokens : null
+  const accessToken = tokens && typeof tokens.access_token === 'string' ? tokens.access_token : ''
+  if (!accessToken || accessToken.length > 16384) return null
+  const expiry = jwtExpiryMs(accessToken)
+  if (expiry > 0 && expiry <= now + DIRECT_EXPIRY_MARGIN_MS) return null
+  const accountId = tokens && typeof tokens.account_id === 'string' && tokens.account_id.length <= 200
+    ? tokens.account_id : ''
+  return { accessToken: accessToken, accountId: accountId }
+}
+
+function codexAppServerBucket(value) {
+  if (!value || typeof value !== 'object') return null
+  const bucket = {}
+  const pairs = [['primary_window', 'primary'], ['secondary_window', 'secondary']]
+  for (const pair of pairs) {
+    const w = value[pair[0]]
+    if (!w || typeof w !== 'object') continue
+    const used = number(w.used_percent)
+    if (used === null) continue
+    const out = { usedPercent: used }
+    const seconds = number(w.limit_window_seconds)
+    if (seconds !== null && seconds > 0) out.windowDurationMins = Math.ceil(seconds / 60)
+    const reset = number(w.reset_at)
+    if (reset !== null && reset > 0) out.resetsAt = reset
+    bucket[pair[1]] = out
+  }
+  return Object.keys(bucket).length > 0 ? bucket : null
+}
+
+function codexAppServerSpendLimit(details) {
+  const out = {}
+  if (details.limit !== undefined) out.limit = details.limit
+  if (details.used !== undefined) out.used = details.used
+  if (details.remaining_percent !== undefined) out.remainingPercent = details.remaining_percent
+  if (details.reset_at !== undefined) out.resetsAt = details.reset_at
+  return out
+}
+
+function codexDirectBuckets(doc) {
+  const buckets = []
+  const general = codexAppServerBucket(doc.rate_limit) || {}
+  if (doc.spend_control && doc.spend_control.individual_limit && typeof doc.spend_control.individual_limit === 'object') {
+    general.individualLimit = codexAppServerSpendLimit(doc.spend_control.individual_limit)
+  }
+  if (Object.keys(general).length > 0) {
+    if (nonEmpty(doc.plan_type)) general.planType = doc.plan_type
+    buckets.push({ id: 'codex', bucket: general })
+  }
+  const review = codexAppServerBucket(doc.code_review_rate_limit)
+  if (review) {
+    review.limitName = 'Code review'
+    buckets.push({ id: 'code_review', bucket: review })
+  }
+  const extras = Array.isArray(doc.additional_rate_limits) ? doc.additional_rate_limits.slice(0, 12) : []
+  for (const extra of extras) {
+    if (!extra || typeof extra !== 'object') continue
+    const bucket = codexAppServerBucket(extra.rate_limit)
+    if (!bucket) continue
+    const name = nonEmpty(extra.limit_name) || nonEmpty(extra.metered_feature) || 'Limit'
+    bucket.limitName = name
+    buckets.push({ id: nonEmpty(extra.metered_feature) || name, bucket: bucket })
+  }
+  return buckets
+}
+
+function codexLimitWindow(window) {
+  if (!window || typeof window !== 'object') return null
+  const used = number(window.usedPercent)
+  if (used === null) return null
+  const mins = number(window.windowDurationMins) || 0
+  let label = 'Limit'
+  if (mins === 10080) label = 'Weekly (7-day)'
+  else if (mins !== 0 && mins % 60 === 0) label = Math.round(mins / 60) + 'h window'
+  else if (mins !== 0) label = (mins === Math.round(mins) ? String(Math.round(mins)) : String(mins)) + 'm window'
+  const reset = number(window.resetsAt) || 0
+  return {
+    limit: { label: label, percent: clamp(used, 0, 100), resetsAt: reset > 0 ? Math.round(reset * 1000) : 0, title: '' },
+    minutes: mins
+  }
+}
+
+function codexWindowTitle(minutes) {
+  if (minutes >= 28 * 24 * 60) return 'Monthly'
+  if (minutes >= 24 * 60) return 'Weekly'
+  if (minutes > 0) return 'Session'
+  return ''
+}
+
+function codexBucketLimits(buckets) {
+  const limits = []
+  for (const item of buckets) {
+    const limitId = item.id
+    const bucket = item.bucket
+    const limitName = nonEmpty(bucket.limitName)
+    const general = limitId === 'codex' || (buckets.length === 1 && !limitName)
+    const name = plain(limitName || limitId, 60).trim()
+    for (const rawWin of [bucket.primary, bucket.secondary]) {
+      const parsed = codexLimitWindow(rawWin)
+      if (!parsed) continue
+      const entry = parsed.limit
+      if (!general) {
+        const span = codexWindowTitle(parsed.minutes)
+        entry.title = span ? name + ' ' + span : name
+      }
+      limits.push(entry)
+    }
+  }
+  return limits
+}
+
+function codexSpendLimit(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return null
+  const cap = number(snapshot.limit)
+  const used = number(snapshot.used)
+  const remaining = number(snapshot.remainingPercent)
+  let share
+  if (cap !== null && cap > 0 && used !== null) share = used / cap
+  else if (remaining !== null) share = 1 - remaining / 100
+  else return null
+  const reset = number(snapshot.resetsAt) || 0
+  return {
+    label: 'Spend limit',
+    percent: clamp(share, 0, 1) * 100,
+    resetsAt: reset > 0 ? Math.round(reset * 1000) : 0,
+    title: 'Spend limit'
+  }
+}
+
+function codexIndividualSpendLimit(buckets) {
+  for (const item of buckets) {
+    if (item.bucket && item.bucket.individualLimit && typeof item.bucket.individualLimit === 'object') {
+      return codexSpendLimit(item.bucket.individualLimit)
+    }
+  }
+  return null
+}
 
 function codexBase(title) {
   const lower = String(title || '').toLowerCase()
@@ -235,10 +533,58 @@ function codexRank(key) {
   return (scoped ? 10 : 0) + (CODEX_BASE_ORDER[base] === undefined ? 9 : CODEX_BASE_ORDER[base])
 }
 
-function collectCodex() {
+function codexProviderFromUsage(doc, record) {
+  if (!doc || typeof doc !== 'object') return null
+  const buckets = codexDirectBuckets(doc)
+  const raw = codexBucketLimits(buckets)
+  const spend = codexIndividualSpendLimit(buckets)
+  if (spend) raw.push(spend)
+  if (raw.length === 0) return null
+  const limits = raw
+    .map(function(entry, idx) { return { idx: idx, limit: codexLimit(entry, 1) } })
+    .sort(function(a, b) {
+      const ra = codexRank(a.limit.key), rb = codexRank(b.limit.key)
+      return ra !== rb ? ra - rb : a.idx - b.idx
+    })
+    .map(function(item) { return item.limit })
+  return {
+    id: 'codex',
+    name: 'Codex',
+    available: true,
+    tier: plain(codexPlanName(nonEmpty(doc.plan_type)), 60),
+    status: '',
+    hint: '',
+    error: '',
+    source: 'codex-direct',
+    limits: limits,
+    activity: activityOf(record),
+    money: null,
+    budgets: []
+  }
+}
+
+async function collectCodexDirect(now, record) {
+  const creds = codexDirectCredentials(now)
+  if (!creds) return null
+  const headers = {
+    Authorization: 'Bearer ' + creds.accessToken,
+    Accept: 'application/json',
+    'User-Agent': COLLECTOR_USER_AGENT
+  }
+  if (creds.accountId) headers['ChatGPT-Account-Id'] = creds.accountId
+  const res = await httpsRequest('GET', CODEX_USAGE_ENDPOINT, headers, null, null, creds.accessToken)
+  if (res.transport || res.status !== 200 || !res.doc) return null
+  return codexProviderFromUsage(res.doc, record)
+}
+
+async function collectCodex() {
+  const saved = usageRecord('codex')
+  const direct = await collectCodexDirect(nowMs(), saved)
+  if (direct) return direct
+
   const command = argValue('--codex') || 'omarchy-agent-usage-codex'
   let record = runJson(command, ['--limits-only'])
-  if (!record) record = usageRecord('codex')
+  if (!record) record = saved
 
   const provider = {
     id: 'codex',
@@ -263,8 +609,12 @@ function collectCodex() {
   const scale = list.some(function(entry) { return (number(entry && entry.percent) || 0) > 1.5 }) ? 1 : 100
   const limits = list
     .filter(function(entry) { return entry && number(entry.percent) !== null })
-    .map(function(entry) { return codexLimit(entry, scale) })
-    .sort(function(a, b) { return codexRank(a.key) - codexRank(b.key) })
+    .map(function(entry, idx) { return { idx: idx, limit: codexLimit(entry, scale) } })
+    .sort(function(a, b) {
+      const ra = codexRank(a.limit.key), rb = codexRank(b.limit.key)
+      return ra !== rb ? ra - rb : a.idx - b.idx
+    })
+    .map(function(item) { return item.limit })
 
   provider.tier = plain(record.tierLabel, 60)
   provider.status = plain(record.usageStatusText, 120)
@@ -277,6 +627,10 @@ function collectCodex() {
 
 // --------------------------------------------------------------------- Grok
 
+const GROK_BILLING_ENDPOINT = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits'
+const GROK_ISSUER_PREFIX = 'https://auth.x.ai'
+const DAY_MS = 86400000
+
 function grokPeriod(periodType) {
   const value = String(periodType || '').toUpperCase()
   if (value.indexOf('MONTH') >= 0) return { short: 'mo', detail: 'Monthly limit' }
@@ -284,14 +638,80 @@ function grokPeriod(periodType) {
   return { short: 'wk', detail: 'Weekly limit' }
 }
 
-function collectGrok() {
-  const args = [path.join(__dirname, 'grok.js')]
-  const grokHome = argValue('--grok-home')
-  const botHome = argValue('--bot-home')
-  if (grokHome) args.push('--home', grokHome)
-  if (botHome) args.push('--bot-home', botHome)
+function grokHomeDir() {
+  const explicit = argValue('--grok-home')
+  if (explicit) return expandHome(explicit)
+  const env = process.env.GROK_HOME || ''
+  if (env) return expandHome(env)
+  const home = process.env.HOME || ''
+  return home ? path.join(home, '.grok') : ''
+}
 
-  const raw = runJson(process.execPath, args)
+function grokBotHomeDir() {
+  const explicit = argValue('--bot-home')
+  if (explicit) return expandHome(explicit)
+  const env = process.env.GROK_BOT_HOME || ''
+  if (env) return expandHome(env)
+  const config = process.env.XDG_CONFIG_HOME || path.join(process.env.HOME || '', '.config')
+  return config ? path.join(config, 'Grok Bot', 'sand-client-persistence') : ''
+}
+
+function grokDirectCredential(grokHome, now) {
+  if (!grokHome) return null
+  const auth = readJsonBounded(path.join(grokHome, 'auth.json'), 256 * 1024)
+  if (!auth || typeof auth !== 'object' || Array.isArray(auth)) return null
+  const keys = Object.keys(auth).sort()
+  for (const k of keys) {
+    if (k.indexOf(GROK_ISSUER_PREFIX) !== 0) continue
+    const entry = auth[k]
+    if (!entry || typeof entry !== 'object') continue
+    const key = typeof entry.key === 'string' ? entry.key : ''
+    if (!key || key.length > 16384) continue
+    const expires = dateMs(entry.expires_at)
+    if (expires > 0 && expires <= now + DIRECT_EXPIRY_MARGIN_MS) return null
+    return { key: key, userId: headerSafe(entry.user_id) }
+  }
+  return null
+}
+
+async function fetchGrokDirect(grokHome, clientVersion, now) {
+  const cred = grokDirectCredential(grokHome, now)
+  if (!cred) return null
+  const headers = {
+    Authorization: 'Bearer ' + cred.key,
+    'X-XAI-Token-Auth': 'xai-grok-cli',
+    Accept: 'application/json',
+    'User-Agent': COLLECTOR_USER_AGENT
+  }
+  if (cred.userId) headers['x-userid'] = cred.userId
+  if (clientVersion) headers['x-grok-client-version'] = clientVersion
+  const res = await httpsRequest('GET', GROK_BILLING_ENDPOINT, headers, null, null, cred.key)
+  if (res.transport || res.status !== 200 || !res.doc || typeof res.doc !== 'object') return null
+  if (!grokHelper.parseConfig({ ctx: res.doc }, now)) return null
+  return res.doc
+}
+
+function grokBotLimit(bot, now) {
+  const expired = (number(bot.expiresAt) || 0) > 0 && now > number(bot.expiresAt)
+  const elapsed = (number(bot.resetsAt) || 0) > 0 && now >= number(bot.resetsAt)
+  return {
+    key: 'bot',
+    label: 'Grok Bot',
+    short: 'bot',
+    detail: 'Grok Bot weekly',
+    percent: clamp(number(bot.percent) || 0, 0, 100),
+    resetsAt: dateMs(bot.resetsAt),
+    stale: expired || elapsed
+  }
+}
+
+async function collectGrok() {
+  const now = nowMs()
+  const grokHome = grokHomeDir()
+  const botHome = grokBotHomeDir()
+  const logPath = grokHome ? path.join(grokHome, 'logs', 'unified.jsonl') : ''
+  const found = logPath ? grokHelper.lastBillingMessage(logPath) : { message: null, error: 'HOME is not set' }
+  const botReading = grokHelper.readBotUsage(botHome)
   const record = usageRecord('grok')
 
   const provider = {
@@ -309,104 +729,270 @@ function collectGrok() {
     budgets: []
   }
 
-  if (raw && raw.ok === true && raw.source === 'grok-bot') {
-    // Grok Bot without the Grok CLI: Grok still shows both meters, the plan's
-    // weekly window empty (only the CLI reports it) and the Bot's allowance.
-    const bot = raw.bot
-    if (bot && number(bot.percent) !== null) {
-      const expired = (number(bot.expiresAt) || 0) > 0 && Date.now() > number(bot.expiresAt)
+  let config = null
+  const clientVersion = headerSafe(found.message && found.message.ver)
+  const directBilling = await fetchGrokDirect(grokHome, clientVersion, now)
+  if (directBilling) {
+    const billing = Object.assign({}, directBilling)
+    if (billing.subscriptionTier === undefined && found.message && found.message.ctx && found.message.ctx.subscriptionTier) {
+      billing.subscriptionTier = found.message.ctx.subscriptionTier
+    }
+    config = grokHelper.parseConfig({ ctx: billing, ts: new Date(now).toISOString() }, now)
+    if (config) provider.source = 'grok-direct'
+  }
+  if (!config && found.message) {
+    config = grokHelper.parseConfig(found.message, now)
+  }
+
+  if (!config) {
+    // Grok Bot without a Grok CLI snapshot: show only Grok Bot weekly
+    // (never fabricate an empty 0% Weekly limit placeholder).
+    if (botReading && number(botReading.percent) !== null) {
       provider.source = 'grok-bot'
-      provider.tier = plain(bot.plan, 60)
-      provider.limits.push({
-        key: 'weekly', label: 'Weekly', short: 'wk', detail: 'Weekly limit', percent: 0, resetsAt: 0, stale: false
+      provider.tier = plain(botReading.plan, 60)
+      provider.limits.push(grokBotLimit(botReading, now))
+      provider.available = true
+      return provider
+    }
+    // No log or direct snapshot: fall back to the Omarchy record if it has limits.
+    if (record && Array.isArray(record.limits) && record.limits.length > 0) {
+      provider.tier = plain(record.tierLabel, 60)
+      provider.status = plain(record.usageStatusText, 120)
+      provider.limits = record.limits.map(function(entry) {
+        const label = plain(entry.label, 60)
+        return {
+          key: label.toLowerCase().indexOf('bot') >= 0 ? 'bot' : 'weekly',
+          label: label || 'Weekly',
+          short: 'wk',
+          detail: label || 'Weekly limit',
+          percent: clamp((number(entry.percent) || 0) * ((number(entry.percent) || 0) <= 1 ? 100 : 1), 0, 100),
+          resetsAt: dateMs(entry.resetsAt),
+          stale: record.limitsStale === true
+        }
       })
-      provider.limits.push({
-        key: 'bot',
-        label: 'Grok Bot',
-        short: 'bot',
-        detail: 'Grok Bot weekly',
-        percent: clamp(number(bot.percent) || 0, 0, 100),
-        resetsAt: dateMs(bot.resetsAt),
-        stale: expired || ((number(bot.resetsAt) || 0) > 0 && Date.now() >= number(bot.resetsAt))
-      })
+      provider.activity = activityOf(record)
       provider.available = true
     }
     return provider
   }
 
-  if (raw && raw.ok === true) {
-    provider.tier = plain(raw.tier, 60)
-    const weekly = raw.weekly
-    if (weekly && number(weekly.usedPercent) !== null) {
-      const period = grokPeriod(weekly.periodType)
-      provider.limits.push({
-        key: 'weekly',
-        label: 'Weekly',
-        short: period.short,
-        detail: period.detail,
-        percent: clamp(number(weekly.usedPercent) || 0, 0, 100),
-        resetsAt: dateMs(weekly.resetsAt),
-        stale: weekly.expired === true
-      })
-    }
-    const bot = raw.bot
-    if (bot && number(bot.percent) !== null) {
-      const expired = (number(bot.expiresAt) || 0) > 0 && Date.now() > number(bot.expiresAt)
-      provider.limits.push({
-        key: 'bot',
-        label: 'Grok Bot',
-        short: 'bot',
-        detail: 'Grok Bot weekly',
-        percent: clamp(number(bot.percent) || 0, 0, 100),
-        resetsAt: dateMs(bot.resetsAt),
-        stale: expired || ((number(bot.resetsAt) || 0) > 0 && Date.now() >= number(bot.resetsAt))
-      })
-    }
-    const local = raw.local
-    if (local) {
-      provider.activity.period = 'week'
-      provider.activity.prompts = Math.max(0, Math.round(number(local.turns) || 0))
-      provider.activity.tokens = Math.max(0, Math.round(number(local.tokens) || 0))
-    }
-    provider.available = provider.limits.length > 0 || provider.tier !== ''
-    return provider
-  }
-
-  // No log snapshot: fall back to the Omarchy record, which may carry limits
-  // written by another collector run.
-  if (record && Array.isArray(record.limits) && record.limits.length > 0) {
-    provider.tier = plain(record.tierLabel, 60)
-    provider.status = plain(record.usageStatusText, 120)
-    provider.limits = record.limits.map(function(entry) {
-      const label = plain(entry.label, 60)
-      return {
-        key: label.toLowerCase().indexOf('bot') >= 0 ? 'bot' : 'weekly',
-        label: label || 'Weekly',
-        short: 'wk',
-        detail: label || 'Weekly limit',
-        percent: clamp((number(entry.percent) || 0) * ((number(entry.percent) || 0) <= 1 ? 100 : 1), 0, 100),
-        resetsAt: dateMs(entry.resetsAt),
-        stale: record.limitsStale === true
-      }
+  provider.tier = plain(config.tier, 60)
+  const weekly = config.weekly
+  if (weekly && number(weekly.usedPercent) !== null) {
+    const period = grokPeriod(weekly.periodType)
+    provider.limits.push({
+      key: 'weekly',
+      label: 'Weekly',
+      short: period.short,
+      detail: period.detail,
+      percent: clamp(number(weekly.usedPercent) || 0, 0, 100),
+      resetsAt: dateMs(weekly.resetsAt),
+      stale: weekly.expired === true
     })
-    provider.activity = activityOf(record)
-    provider.available = true
   }
+  if (botReading && number(botReading.percent) !== null) {
+    provider.limits.push(grokBotLimit(botReading, now))
+  }
+  const since = weekly && weekly.periodStart > 0 ? weekly.periodStart : now - 7 * DAY_MS
+  const local = grokHome ? grokHelper.walkSessionUsage(path.join(grokHome, 'sessions'), since) : null
+  if (local) {
+    provider.activity.period = 'week'
+    provider.activity.prompts = Math.max(0, Math.round(number(local.turns) || 0))
+    provider.activity.tokens = Math.max(0, Math.round(number(local.tokens) || 0))
+  }
+  provider.available = provider.limits.length > 0 || provider.tier !== ''
   return provider
 }
 
 // ----------------------------------------------------------------- OpenCode
 
+const OPENCODE_GO_USAGE_ENDPOINT = 'https://opencode.ai/zen/go/v1/usage'
+const OPENCODE_DEFAULT_CONSOLE = 'https://opencode.ai/console'
+const OPENCODE_BUDGETS_PATH = '/api/policies/current-budgets'
 const OPENCODE_WINDOWS = [
   { key: 'session', label: 'Session', short: '5h', detail: '5-hour session', field: 'rolling' },
   { key: 'weekly', label: 'Week', short: '7d', detail: 'Weekly (7-day)', field: 'weekly' },
   { key: 'monthly', label: 'Month', short: '1m', detail: 'Monthly', field: 'monthly' }
 ]
 
+function opencodeDatabasePath() {
+  const candidates = []
+  const xdg = nonEmpty(process.env.XDG_DATA_HOME)
+  if (xdg && path.isAbsolute(xdg)) candidates.push(path.join(xdg, 'opencode/opencode.db'))
+  const home = process.env.HOME || ''
+  if (home) candidates.push(path.join(home, '.local/share/opencode/opencode.db'))
+  for (const file of candidates) {
+    try {
+      if (fs.statSync(file).isFile()) return file
+    } catch (e) {}
+  }
+  return ''
+}
+
+function runSqliteJson(dbPath, sql) {
+  let output
+  try {
+    output = execFileSync('sqlite3', ['-readonly', '-json', '-cmd', '.timeout 2000', dbPath, sql], {
+      encoding: 'utf8',
+      timeout: 8000,
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+  } catch (e) {
+    return []
+  }
+  try {
+    const parsed = JSON.parse(output)
+    return Array.isArray(parsed) ? parsed : []
+  } catch (e) {
+    return []
+  }
+}
+
+function opencodeDirectCredential(now) {
+  const dbPath = opencodeDatabasePath()
+  if (!dbPath) return null
+  const rows = runSqliteJson(dbPath, "select value from credential where integration_id='opencode' and active=1 limit 1;")
+  const rawValue = rows[0] && typeof rows[0].value === 'string' ? rows[0].value : ''
+  if (!rawValue || Buffer.byteLength(rawValue, 'utf8') > 65536) return null
+  let value
+  try { value = JSON.parse(rawValue) } catch (e) { return null }
+  if (!value || typeof value !== 'object') return null
+  const token = nonEmpty(value.access) || nonEmpty(value.key)
+  if (!token || token.length > 16384) return null
+  const expires = dateMs(value.expires)
+  if (expires > 0 && expires <= now + DIRECT_EXPIRY_MARGIN_MS) return null
+  const metadata = value.metadata && typeof value.metadata === 'object' ? value.metadata : {}
+  const orgID = text(metadata.orgID, 200)
+  if (!orgID) return null
+  let server = nonEmpty(metadata.server) || OPENCODE_DEFAULT_CONSOLE
+  try {
+    if (new URL(server).hostname.toLowerCase() === 'console.opencode.ai') server = OPENCODE_DEFAULT_CONSOLE
+  } catch (e) {
+    return null
+  }
+  if (!isAllowedUsageHost(server)) return null
+  try {
+    if (new URL(server).hostname.toLowerCase() !== 'opencode.ai') return null
+  } catch (e) {
+    return null
+  }
+  return {
+    token: token,
+    orgID: orgID,
+    orgName: text(metadata.orgName, 200),
+    server: server.endsWith('/') ? server.slice(0, -1) : server
+  }
+}
+
+function opencodeGoWindows(usage) {
+  const go = {}
+  for (const win of OPENCODE_WINDOWS) {
+    const entry = usage && usage[win.field] && typeof usage[win.field] === 'object' ? usage[win.field] : null
+    if (!entry) continue
+    const mapped = { limited: entry.status === 'rate-limited' }
+    if (entry.percent !== undefined) mapped.percent = entry.percent
+    if (entry.resetsAt !== undefined) mapped.resetsAt = entry.resetsAt
+    go[win.field] = mapped
+  }
+  return go
+}
+
+function opencodeRouteBudgets(budgets) {
+  if (!Array.isArray(budgets)) return []
+  return budgets.slice(0, 50)
+    .filter(function(b) { return b && typeof b === 'object' })
+    .map(function(b) {
+      const out = {}
+      if (b.ruleID !== undefined) out.id = b.ruleID
+      if (b.limitDollars !== undefined) out.limit = b.limitDollars
+      if (b.spentDollars !== undefined) out.spent = b.spentDollars
+      const reset = dateMs(b.resetsAt)
+      if (reset > 0) out.resetsAt = reset
+      return out
+    })
+}
+
+async function fetchOpencodeDirect(now) {
+  const cred = opencodeDirectCredential(now)
+  if (!cred) return null
+  const headers = {
+    Authorization: 'Bearer ' + cred.token,
+    Accept: 'application/json',
+    'User-Agent': COLLECTOR_USER_AGENT,
+    'x-opencode-org-id': cred.orgID
+  }
+  const res = await httpsRequest('GET', OPENCODE_GO_USAGE_ENDPOINT, headers, null, null, cred.token)
+  if (res.transport || res.status !== 200 || !res.doc || !res.doc.usage || typeof res.doc.usage !== 'object') {
+    return null
+  }
+  const data = { go: opencodeGoWindows(res.doc.usage) }
+  if (cred.orgName) data.workspace = { name: cred.orgName }
+
+  const budgetHeaders = {
+    Authorization: 'Bearer ' + cred.token,
+    Accept: 'application/json',
+    'User-Agent': COLLECTOR_USER_AGENT,
+    'x-org-id': cred.orgID
+  }
+  const budgetRes = await httpsRequest('GET', cred.server + OPENCODE_BUDGETS_PATH, budgetHeaders, null, null, cred.token)
+  if (!budgetRes.transport && budgetRes.status === 200 && Array.isArray(budgetRes.doc)) {
+    data.budgets = opencodeRouteBudgets(budgetRes.doc)
+  }
+  return data
+}
+
+function opencodeSqliteActivity(now) {
+  const dbPath = opencodeDatabasePath()
+  if (!dbPath) return null
+  const tables = runSqliteJson(dbPath, "select name from sqlite_master where type='table' and name in ('session_message','message');")
+  const names = new Set(tables.map(function(r) { return r && r.name }).filter(Boolean))
+  const d = new Date(now)
+  const since = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const tokenSum = "coalesce(json_extract(data,'$.tokens.input'),0)+coalesce(json_extract(data,'$.tokens.output'),0)" +
+    "+coalesce(json_extract(data,'$.tokens.reasoning'),0)+coalesce(json_extract(data,'$.tokens.cache.read'),0)" +
+    "+coalesce(json_extract(data,'$.tokens.cache.write'),0)"
+  let sql = ''
+  if (names.has('session_message')) {
+    sql = "select (select count(*) from session_message where type='user' and time_created >= " + since + ') as prompts, ' +
+      '(select coalesce(sum(' + tokenSum + "),0) from session_message where type='assistant' and time_created >= " + since + ') as tokens;'
+  } else if (names.has('message')) {
+    sql = "select (select count(*) from message where json_extract(data,'$.role')='user' and time_created >= " + since + ') as prompts, ' +
+      '(select coalesce(sum(' + tokenSum + "),0) from message where json_extract(data,'$.role')='assistant' and time_created >= " + since + ') as tokens;'
+  } else {
+    return null
+  }
+  const row = runSqliteJson(dbPath, sql)[0]
+  if (!row) return null
+  return {
+    period: 'today',
+    prompts: Math.max(0, Math.round(number(row.prompts) || 0)),
+    tokens: Math.max(0, Math.round(number(row.tokens) || 0)),
+    totalPrompts: 0,
+    accounts: 0
+  }
+}
+
+function opencodeServiceRunning(command) {
+  try {
+    const out = execFileSync(command, ['service', 'status'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      maxBuffer: 64 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+    return String(out || '').trim().indexOf('http') === 0
+  } catch (e) {
+    return false
+  }
+}
+
 function opencodeData(command) {
-  let doc = runJson(command, ['api', 'GET', '/api/experimental/usage/limits'])
-  if (!doc || !Object.prototype.hasOwnProperty.call(doc, 'data')) {
-    doc = runJson(command, ['api', '--standalone', 'GET', '/api/experimental/usage/limits'])
+  // Prefer --standalone so we never auto-start OpenCode's long-lived background
+  // service; only talk to the shared service when it is already running.
+  let doc = runJson(command, ['api', '--standalone', 'GET', '/api/experimental/usage/limits'])
+  if ((!doc || !Object.prototype.hasOwnProperty.call(doc, 'data')) && opencodeServiceRunning(command)) {
+    doc = runJson(command, ['api', 'GET', '/api/experimental/usage/limits'])
   }
   if (!doc) return { error: 'opencode did not answer' }
   if (Object.prototype.hasOwnProperty.call(doc, 'data')) {
@@ -417,36 +1003,7 @@ function opencodeData(command) {
   return { data: doc }
 }
 
-function collectOpencode() {
-  const command = argValue('--opencode') || 'opencode'
-  const result = opencodeData(command)
-  const record = usageRecord('opencode')
-
-  const provider = {
-    id: 'opencode',
-    name: 'OpenCode',
-    available: false,
-    tier: '',
-    status: '',
-    hint: '',
-    error: '',
-    source: 'opencode-api',
-    limits: [],
-    activity: activityOf(record),
-    money: null,
-    budgets: []
-  }
-
-  if (result.error) {
-    provider.error = result.error
-    return provider
-  }
-  if (result.signedOut) {
-    provider.status = 'Not signed in'
-    return provider
-  }
-  const data = result.data
-
+function applyOpencodeData(data, provider, record) {
   const workspace = data.workspace && typeof data.workspace === 'object' ? data.workspace : null
   provider.tier = workspace ? plain(workspace.name, 60) : ''
   provider.status = 'Go'
@@ -468,7 +1025,8 @@ function collectOpencode() {
       detail: window.detail,
       percent: clamp(percent, 0, 100),
       resetsAt: dateMs(entry.resetsAt),
-      stale: false
+      stale: false,
+      limited: entry.limited === true
     })
   })
 
@@ -480,7 +1038,7 @@ function collectOpencode() {
         const limit = number(entry.limit) || 0
         const spent = number(entry.spent) || 0
         return {
-          id: plain(entry.id, 60),
+          id: plain(entry.name || entry.id, 60),
           limit: limit,
           spent: spent,
           percent: limit > 0 ? clamp(spent / limit * 100, 0, 100) : 0,
@@ -491,6 +1049,51 @@ function collectOpencode() {
 
   provider.available = provider.limits.length > 0
   return provider
+}
+
+async function collectOpencode() {
+  const now = nowMs()
+  const command = argValue('--opencode') || 'opencode'
+  const record = usageRecord('opencode')
+  let activity = activityOf(record)
+  if (activity.prompts === 0 && activity.tokens === 0) {
+    const fromDb = opencodeSqliteActivity(now)
+    if (fromDb && (fromDb.prompts > 0 || fromDb.tokens > 0)) {
+      activity = Object.assign({}, activity, { prompts: fromDb.prompts, tokens: fromDb.tokens })
+    }
+  }
+
+  const provider = {
+    id: 'opencode',
+    name: 'OpenCode',
+    available: false,
+    tier: '',
+    status: '',
+    hint: '',
+    error: '',
+    source: 'opencode-api',
+    limits: [],
+    activity: activity,
+    money: null,
+    budgets: []
+  }
+
+  const direct = await fetchOpencodeDirect(now)
+  if (direct) {
+    provider.source = 'opencode-direct'
+    return applyOpencodeData(direct, provider, record)
+  }
+
+  const result = opencodeData(command)
+  if (result.error) {
+    provider.error = result.error
+    return provider
+  }
+  if (result.signedOut) {
+    provider.status = 'Not signed in'
+    return provider
+  }
+  return applyOpencodeData(result.data, provider, record)
 }
 
 // --------------------------------------------------------------- OpenRouter
@@ -729,11 +1332,11 @@ function resolveManagementKey() {
 
 // ------------------------------------------------------------------ HTTP
 
-// One bounded HTTPS request to openrouter.ai: response size, a wall-clock
-// timeout (capped by `deadline`, a monotonic ms value) and the key only in the
-// Authorization header. Resolves { status, doc } (doc null when not JSON) or
-// { transport } with a scrubbed message; never rejects.
-function requestJson(method, url, key, body, deadline) {
+// One bounded HTTPS request. Enforces `USAGE_HOSTS` whenever an Authorization
+// header is present, caps request/response sizes and timeout (bounded by
+// `deadline`, a monotonic ms value), follows no redirects, and scrubs secrets
+// from any transport error. Resolves { status, doc, headers } or { transport }.
+function httpsRequest(method, url, rawHeaders, body, deadline, secretToScrub, maxReqBody) {
   return new Promise(function(resolve) {
     let settled = false
     let timer = null
@@ -743,25 +1346,38 @@ function requestJson(method, url, key, body, deadline) {
       if (timer) clearTimeout(timer)
       resolve(value)
     }
+    const headers = Object.assign({}, rawHeaders || {})
+    let parsedUrl
+    try {
+      parsedUrl = new URL(url)
+    } catch (e) {
+      done({ transport: 'invalid URL' })
+      return
+    }
+    if (parsedUrl.protocol !== 'https:') {
+      done({ transport: 'invalid URL' })
+      return
+    }
+    if (carriesCredentials(headers) && !isAllowedUsageHost(url)) {
+      const host = plain(parsedUrl.hostname || '', 80)
+      done({ transport: 'refused to send credentials to ' + (host || 'that address'), hostNotAllowed: true })
+      return
+    }
     const remaining = deadline ? deadline - monoMs() : HTTP_TIMEOUT_MS
     if (remaining <= 0) {
-      done({ transport: 'OpenRouter took too long to answer' })
+      done({ transport: 'request timed out' })
       return
     }
     const timeout = Math.min(HTTP_TIMEOUT_MS, remaining)
-    const headers = {
-      Authorization: 'Bearer ' + key,
-      Accept: 'application/json',
-      'User-Agent': 'omarchy-agent-meters/1.2'
-    }
     let payload = null
+    const bodyCap = maxReqBody || MAX_HTTP_REQUEST_BODY
     if (body !== null && body !== undefined) {
       payload = Buffer.from(String(body), 'utf8')
-      if (payload.length > MAX_REQUEST_BODY) {
+      if (payload.length > bodyCap) {
         done({ transport: 'request too large' })
         return
       }
-      headers['Content-Type'] = 'application/json'
+      if (!headers['Content-Type'] && !headers['content-type']) headers['Content-Type'] = 'application/json'
       headers['Content-Length'] = payload.length
     }
     let req
@@ -778,7 +1394,7 @@ function requestJson(method, url, key, body, deadline) {
           }
           chunks.push(chunk)
         })
-        res.on('error', function() { done({ transport: 'could not read the OpenRouter response' }) })
+        res.on('error', function() { done({ transport: 'could not read the response' }) })
         res.on('end', function() {
           let doc = null
           try {
@@ -786,11 +1402,13 @@ function requestJson(method, url, key, body, deadline) {
           } catch (e) {
             doc = null
           }
-          done({ status: Number(res.statusCode) || 0, doc: doc })
+          const respHeaders = {}
+          for (const k of Object.keys(res.headers || {})) respHeaders[k.toLowerCase()] = String(res.headers[k])
+          done({ status: Number(res.statusCode) || 0, doc: doc, headers: respHeaders })
         })
       })
     } catch (e) {
-      done({ transport: 'could not reach OpenRouter' })
+      done({ transport: 'could not reach ' + plain(parsedUrl.hostname || 'service', 80) })
       return
     }
     timer = setTimeout(function() {
@@ -798,11 +1416,28 @@ function requestJson(method, url, key, body, deadline) {
       done({ transport: 'request timed out' })
     }, timeout)
     req.on('error', function(e) {
-      done({ transport: scrub(e && e.message ? e.message : 'could not reach OpenRouter', key) || 'could not reach OpenRouter' })
+      const fallback = 'could not reach ' + plain(parsedUrl.hostname || 'service', 80)
+      done({ transport: scrub(e && e.message ? e.message : fallback, secretToScrub) || fallback })
     })
     if (payload) req.write(payload)
     req.end()
   })
+}
+
+// One bounded HTTPS request to openrouter.ai: response size, a wall-clock
+// timeout (capped by `deadline`, a monotonic ms value) and the key only in the
+// Authorization header. Resolves { status, doc } (doc null when not JSON) or
+// { transport } with a scrubbed message; never rejects.
+function requestJson(method, url, key, body, deadline) {
+  if (deadline && deadline - monoMs() <= 0) {
+    return Promise.resolve({ transport: 'OpenRouter took too long to answer' })
+  }
+  const headers = {
+    Authorization: 'Bearer ' + key,
+    Accept: 'application/json',
+    'User-Agent': COLLECTOR_USER_AGENT
+  }
+  return httpsRequest(method, url, headers, body, deadline, key, MAX_REQUEST_BODY)
 }
 
 function apiMessage(doc, key) {
@@ -1327,12 +1962,21 @@ async function collectOpenRouter() {
 
 // --------------------------------------------------------------------- main
 
+function collectAntigravityProvider() {
+  return antigravityHelper.collectAntigravity({
+    antigravityHome: argValue('--antigravity-home'),
+    now: nowMs(),
+    httpsRequest: httpsRequest
+  })
+}
+
 async function main() {
   const providers = await Promise.all([
     Promise.resolve().then(collectClaude).catch(function(e) { return null }),
     Promise.resolve().then(collectCodex).catch(function(e) { return null }),
     Promise.resolve().then(collectGrok).catch(function(e) { return null }),
     Promise.resolve().then(collectOpencode).catch(function(e) { return null }),
+    Promise.resolve().then(collectAntigravityProvider).catch(function(e) { return null }),
     collectOpenRouter().catch(function(e) {
       return {
         id: 'openrouter', name: 'OpenRouter', available: false, tier: '', status: '', hint: '',
@@ -1355,6 +1999,16 @@ if (require.main === module) {
   })
 } else {
   module.exports = {
+    USAGE_HOSTS: USAGE_HOSTS,
+    isAllowedUsageHost: isAllowedUsageHost,
+    httpsRequest: httpsRequest,
+    jwtExpiryMs: jwtExpiryMs,
+    headerSafe: headerSafe,
+    codexPlanName: codexPlanName,
+    codexDirectBuckets: codexDirectBuckets,
+    codexProviderFromUsage: codexProviderFromUsage,
+    opencodeGoWindows: opencodeGoWindows,
+    opencodeRouteBudgets: opencodeRouteBudgets,
     normalizeManagementKey: normalizeManagementKey,
     readManagementKeyFile: readManagementKeyFile,
     scrub: scrub,

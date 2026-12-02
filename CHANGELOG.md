@@ -1,5 +1,66 @@
 # Changelog
 
+## 1.3.0 — 2026-12-01
+
+- **Antigravity support.** Added Google Antigravity (IDE, Desktop App and CLI)
+  with its own monochrome arch mark (`marks/AntigravityMark.qml`), bar meters,
+  panel section, `showAntigravity` switch and `antigravityHome` override
+  (`ANTIGRAVITY_HOME`):
+  - prefers a running local Antigravity `language_server` discovered via `ps`
+    and Linux `/proc` socket inspection (sockets only) over loopback
+    (`127.0.0.1`) Connect-RPC (`GetUserStatus`, `RetrieveUserQuotaSummary`,
+    `GetCommandModelConfigs`);
+  - falls back read-only when installed to Linux Secret Service
+    (`service=gemini username=antigravity`, unwrapping `go-keyring-base64:` and
+    hex blobs) or local `antigravity-oauth-token` / `oauth_creds.json` under
+    `~/.gemini/antigravity*` against `daily-cloudcode-pa.googleapis.com` with
+    versioned ACP `User-Agent: antigravity/acp/2.0.0`, mapping primary
+    **Session (5-hour)** (`5h`) and **Weekly (7-day)** (`7d`) limits and
+    omitting untouched 0% third-party (`Claude & GPT`) buckets; a disabled
+    quota bucket counts as used up (100%, limited) rather than free;
+  - when the saved sign-in is lapsed but renewable (*Limits paused*), falls
+    back to `agy -p /usage --output-format json --print-timeout 20s` in an
+    empty temporary directory at most once every 10 minutes (tracked by a
+    non-secret memo file), then re-reads the sign-in in case `agy` renewed it;
+    a missing or refused sign-in never starts `agy`.
+- **Codex, Grok and OpenCode now ask their services directly.** Each makes the
+  same usage request the agent itself makes using its saved sign-in (read-only,
+  never renewed) and falls back to the local CLI/log path when that cannot be
+  used:
+  - **Codex:** `GET https://chatgpt.com/backend-api/wham/usage` with the
+    ChatGPT sign-in in `$CODEX_HOME/auth.json`; falls back to
+    `omarchy-agent-usage-codex --limits-only`.
+  - **Grok:** `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`
+    with the sign-in in `$GROK_HOME/auth.json` (borrowing `subscriptionTier`
+    and client version from the newest billing log line); falls back to the
+    billing log snapshot.
+  - **OpenCode:** `GET https://opencode.ai/zen/go/v1/usage` and
+    `{server}/api/policies/current-budgets` with the active `opencode` sign-in
+    from `opencode.db` (`sqlite3 -readonly -json`), plus today's SQLite
+    activity fallback. When falling back to the CLI, runs
+    `opencode api --standalone` first and only talks to the shared service if
+    `opencode service status` says it is already running (never auto-starting
+    it). Preserves the `limited` flag on rate-limited windows.
+- **A token can only reach its own service.** Every HTTPS request carrying an
+  `Authorization` header is checked against a fixed exact-host allowlist
+  (`USAGE_HOSTS`: `openrouter.ai`, `api.anthropic.com`, `chatgpt.com`,
+  `cli-chat-proxy.grok.com`, `opencode.ai`, `cloudcode-pa.googleapis.com`,
+  `daily-cloudcode-pa.googleapis.com`) and refused otherwise.
+- **No empty `0%` Grok placeholder.** When only Grok Bot is present (without a
+  Grok CLI billing snapshot), Grok now shows **Grok Bot weekly** alone instead
+  of fabricating an empty `0%` **Weekly limit** row.
+- **Hidden agents leave the dropdown panel too.** Switching an agent off in
+  Settings now hides it from both the bar and the main dropdown panel;
+  re-enable hidden agents from Settings (the gear). If every detected agent is
+  switched off, the panel shows an *All agents hidden* state with a direct
+  **Open Settings…** button.
+- **Manual refresh is never blocked by automatic polls.** Manual refresh now
+  tracks its 30-second cooldown separately from background polls, and the
+  panel's Refresh button visibly disables with a tooltip during cooldown.
+- **Paused/expired limits stay visible as stale.** Merging a fresh *Sign-in
+  expired* or *Limits paused* reading over previous limits now keeps those
+  limits marked stale until the agent refreshes its own sign-in.
+
 ## 1.2.0 — 2026-11-19
 
 - **OpenRouter account-wide with a management key.** Store a key from

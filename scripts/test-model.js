@@ -82,6 +82,7 @@ test('rejects an unreadable or failed result', function() {
 
 test('orders and filters the visible providers', function() {
   const list = [
+    provider({ id: 'antigravity', name: 'Antigravity' }),
     provider({ id: 'claude' }),
     provider({ id: 'codex' }),
     provider({ id: 'grok' }),
@@ -90,13 +91,14 @@ test('orders and filters the visible providers', function() {
     provider({ id: 'grok', available: false })
   ]
   const order = M.visibleProviders(list, {}).map(function(p) { return p.id }).join(',')
-  assert.strictEqual(order, 'openrouter,opencode,grok,codex,claude')
+  assert.strictEqual(order, 'openrouter,opencode,grok,codex,claude,antigravity')
   const hidden = M.visibleProviders(list, { claude: false, openrouter: false }).map(function(p) { return p.id }).join(',')
-  assert.strictEqual(hidden, 'opencode,grok,codex')
+  assert.strictEqual(hidden, 'opencode,grok,codex,antigravity')
 })
 
 test('honours a saved agent order and moves within it', function() {
   const list = [
+    provider({ id: 'antigravity', name: 'Antigravity' }),
     provider({ id: 'claude' }),
     provider({ id: 'codex' }),
     provider({ id: 'grok' }),
@@ -104,7 +106,7 @@ test('honours a saved agent order and moves within it', function() {
     provider({ id: 'openrouter' })
   ]
   const ordered = M.orderedProviders(list, {}, 'grok,claude').map(function(p) { return p.id }).join(',')
-  assert.strictEqual(ordered, 'grok,claude,openrouter,opencode,codex')
+  assert.strictEqual(ordered, 'grok,claude,openrouter,opencode,codex,antigravity')
   assert.strictEqual(M.parseOrder('grok, bogus, grok, claude').join(','), 'grok,claude')
   assert.strictEqual(M.moveOrder('grok,claude,opencode,openrouter', 'claude', -1).join(','), 'claude,grok,opencode,openrouter')
   assert.strictEqual(M.moveOrder('claude,grok', 'claude', -1).join(','), 'claude,grok')
@@ -112,14 +114,14 @@ test('honours a saved agent order and moves within it', function() {
 })
 
 test('computes a drag-and-drop insertion order', function() {
-  const all = ['openrouter', 'opencode', 'grok', 'codex', 'claude']
-  assert.strictEqual(M.reorderInsert('', all, 'claude', 0).join(','), 'claude,openrouter,opencode,grok,codex')
-  assert.strictEqual(M.reorderInsert('', all, 'openrouter', 4).join(','), 'opencode,grok,codex,claude,openrouter')
-  assert.strictEqual(M.reorderInsert('', all, 'grok', 2).join(','), 'openrouter,opencode,grok,codex,claude')
+  const all = ['openrouter', 'opencode', 'grok', 'codex', 'claude', 'antigravity']
+  assert.strictEqual(M.reorderInsert('', all, 'claude', 0).join(','), 'claude,openrouter,opencode,grok,codex,antigravity')
+  assert.strictEqual(M.reorderInsert('', all, 'openrouter', 5).join(','), 'opencode,grok,codex,claude,antigravity,openrouter')
+  assert.strictEqual(M.reorderInsert('', all, 'grok', 2).join(','), 'openrouter,opencode,grok,codex,claude,antigravity')
   // A hidden agent keeps its slot when a visible agent moves around it.
-  assert.strictEqual(M.reorderInsert('openrouter,opencode,grok,codex,claude', ['opencode', 'claude'], 'claude', 0).join(','), 'openrouter,claude,opencode,grok,codex')
-  assert.strictEqual(M.reorderInsert('', all, 'claude', 99).join(','), 'openrouter,opencode,grok,codex,claude')
-  assert.strictEqual(M.reorderInsert('', all, 'claude', -5).join(','), 'claude,openrouter,opencode,grok,codex')
+  assert.strictEqual(M.reorderInsert('openrouter,opencode,grok,codex,claude,antigravity', ['opencode', 'claude'], 'claude', 0).join(','), 'openrouter,claude,opencode,grok,codex,antigravity')
+  assert.strictEqual(M.reorderInsert('', all, 'claude', 99).join(','), 'openrouter,opencode,grok,codex,antigravity,claude')
+  assert.strictEqual(M.reorderInsert('', all, 'claude', -5).join(','), 'claude,openrouter,opencode,grok,codex,antigravity')
 })
 
 test('filters shown agents without changing their order', function() {
@@ -496,21 +498,60 @@ test('only a fresh, error-free OpenRouter read advances the history', function()
     'a failed read past the 1st leaves the history alone')
 })
 
-test('the panel lists OpenRouter without a key; the bar does not', function() {
+test('the panel hides deselected agents; settings still lists every detected agent', function() {
   const ids = function(list) { return list.map(function(p) { return p.id }).join(',') }
   const claude = provider()
+  const ag = provider({ id: 'antigravity', name: 'Antigravity' })
   const missing = provider({ id: 'openrouter', available: false, hint: 'No OpenRouter key found.' })
-  const ordered = M.orderedProviders([claude, missing], {}, '')
-  assert.strictEqual(ids(ordered), 'claude', 'an agent with no key or plan is not available')
-  assert.strictEqual(ids(M.panelProviders(ordered, [claude, missing])), 'claude,openrouter',
-    'the panel gets the setup section last')
-  assert.strictEqual(ids(M.shownProviders(ordered, {})), 'claude', 'the bar still only draws available agents')
+  const all = [claude, ag, missing]
+  const ordered = M.orderedProviders(all, {}, '')
+  assert.strictEqual(ids(ordered), 'claude,antigravity', 'an agent with no key or plan is not available')
+
+  const shown = M.shownProviders(ordered, { antigravity: false })
+  assert.strictEqual(ids(shown), 'claude')
+  assert.strictEqual(ids(M.panelProviders(shown, all, { antigravity: false })), 'claude,openrouter',
+    'hidden antigravity leaves the panel; unkeyed OpenRouter stays when not hidden')
+  assert.strictEqual(ids(M.panelProviders(shown, all, { antigravity: false, openrouter: false })), 'claude',
+    'switching OpenRouter off hides its setup section too')
+  assert.strictEqual(ids(M.panelProviders([], all, { claude: false, antigravity: false })), '',
+    'when every detected agent is hidden, the panel shows the all-hidden state')
+  assert.strictEqual(ids(M.settingsProviders(ordered, all)), 'claude,antigravity,openrouter',
+    'settings keeps hidden agents and unkeyed OpenRouter so they can be re-enabled')
 
   const keyed = provider({ id: 'openrouter' })
   const ordered2 = M.orderedProviders([claude, keyed], {}, '')
-  assert.strictEqual(ids(M.panelProviders(ordered2, [claude, keyed])), 'openrouter,claude',
+  assert.strictEqual(ids(M.panelProviders(ordered2, [claude, keyed], {})), 'openrouter,claude',
     'an available OpenRouter is listed once, in providerOrder order')
-  assert.strictEqual(ids(M.panelProviders([], [])), '', 'no providers, no setup section')
+  assert.strictEqual(ids(M.panelProviders([], [], {})), '', 'no providers, no setup section')
+})
+
+test('mergeProviders preserves numbers on error and marks limits stale when paused', function() {
+  const prev = [
+    provider({ id: 'antigravity', name: 'Antigravity', tier: 'Google AI Pro', limits: [limit('session', 20, cycleEnd), limit('weekly', 45, cycleEnd)] }),
+    provider({ id: 'claude', tier: 'Max 5x', limits: [limit('session', 10, cycleEnd)] })
+  ]
+  const paused = M.mergeProviders(prev, [
+    provider({ id: 'antigravity', name: 'Antigravity', available: false, tier: '', status: 'Limits paused', hint: 'Open Antigravity', limits: [] }),
+    provider({ id: 'claude', available: false, tier: '', status: 'Not running', error: 'timeout', hint: 'retrying', limits: [] })
+  ])
+  assert.strictEqual(paused[0].available, true)
+  assert.strictEqual(paused[0].tier, 'Google AI Pro')
+  assert.strictEqual(paused[0].status, 'Limits paused')
+  assert.strictEqual(paused[0].limits.length, 2)
+  assert.strictEqual(paused[0].limits[0].stale, true)
+  assert.strictEqual(paused[0].limits[1].stale, true)
+  assert.strictEqual(paused[1].available, true)
+  assert.strictEqual(paused[1].error, 'timeout')
+  assert.strictEqual(paused[1].limits[0].percent, 10)
+  assert.strictEqual(paused[1].limits[0].stale, false)
+})
+
+test('canFetch separates manual 30s cooldown from automatic 60s floor', function() {
+  assert.strictEqual(M.canFetch(0, now, true), true)
+  assert.strictEqual(M.canFetch(now - 29000, now, true), false)
+  assert.strictEqual(M.canFetch(now - 30000, now, true), true)
+  assert.strictEqual(M.canFetch(now - 59000, now, false), false)
+  assert.strictEqual(M.canFetch(now - 60000, now, false), true)
 })
 
 process.stdout.write('all model tests passed\n')

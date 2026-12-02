@@ -112,7 +112,7 @@ function lastBillingMessage(logPath) {
   return { message: null, error: 'no billing snapshot in the Grok log yet' }
 }
 
-function parseConfig(message) {
+function parseConfig(message, nowMs) {
   const ctx = message && message.ctx && typeof message.ctx === 'object' ? message.ctx : null
   const config = ctx && ctx.config && typeof ctx.config === 'object' ? ctx.config : null
   if (!config) return null
@@ -135,7 +135,7 @@ function parseConfig(message) {
     return num(value)
   }
 
-  const now = Date.now()
+  const now = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now()
   return {
     tier: text(ctx.subscriptionTier, 60),
     unified: config.isUnifiedBillingUser === true,
@@ -350,8 +350,19 @@ function main() {
   process.stdout.write(JSON.stringify(out) + '\n')
 }
 
-try {
-  main()
-} catch (e) {
-  fail(e && e.message ? e.message : 'could not read the Grok log')
+if (require.main === module) {
+  try {
+    main()
+  } catch (e) {
+    fail(e && e.message ? e.message : 'could not read the Grok log')
+  }
+} else {
+  module.exports = {
+    homeDir: homeDir,
+    botHomeDir: botHomeDir,
+    lastBillingMessage: lastBillingMessage,
+    parseConfig: parseConfig,
+    readBotUsage: readBotUsage,
+    walkSessionUsage: walkSessionUsage
+  }
 }

@@ -18,8 +18,10 @@ const home = path.join(tmp, 'home')
 const bin = path.join(tmp, 'bin')
 const grokHome = path.join(tmp, 'grok')
 const emptyBot = path.join(tmp, 'no-bot')
+const emptyAntigravity = path.join(tmp, 'no-antigravity')
 fs.mkdirSync(path.join(home, '.local/state/omarchy/agents/usage'), { recursive: true })
 fs.mkdirSync(path.join(home, '.config'), { recursive: true })
+fs.mkdirSync(path.join(home, '.cache'), { recursive: true })
 fs.mkdirSync(bin, { recursive: true })
 fs.mkdirSync(grokHome, { recursive: true })
 fs.mkdirSync(emptyBot, { recursive: true })
@@ -43,17 +45,31 @@ function script(name, body) {
 }
 
 const inheritLog = path.join(tmp, 'inherited.log')
+const opencodeLog = path.join(tmp, 'opencode.log')
 const opencode = script('opencode', `
 printf '%s\\n' "\${OPENROUTER_MANAGEMENT_KEY:-unset}" >> "${inheritLog}"
+printf '%s\\n' "$*" >> "${opencodeLog}"
+if [ "$1" = "service" ] && [ "$2" = "status" ]; then
+  if [ "\${FAKE_OPENCODE_SERVICE:-0}" = "1" ]; then
+    echo "http://127.0.0.1:4096"
+    exit 0
+  fi
+  exit 1
+fi
 if [ "$1" = "api" ]; then
+  if [ "\${FAKE_OPENCODE_STANDALONE_FAIL:-0}" = "1" ] && [ "$2" = "--standalone" ]; then
+    exit 1
+  fi
   cat <<'JSON'
-{"data":{"workspace":{"id":"w1","name":"work"},"go":{"rolling":{"percent":10,"limited":false,"resetsAt":1000},"weekly":{"percent":20,"limited":false,"resetsAt":2000},"monthly":{"percent":30,"limited":false,"resetsAt":3000}},"budgets":[{"id":"console","limit":10,"spent":2.5,"resetsAt":4000}]}}
+{"data":{"workspace":{"id":"w1","name":"work"},"go":{"rolling":{"percent":10,"limited":false,"resetsAt":1000},"weekly":{"percent":20,"limited":false,"resetsAt":2000},"monthly":{"percent":30,"limited":true,"resetsAt":3000}},"budgets":[{"id":"console","limit":10,"spent":2.5,"resetsAt":4000}]}}
 JSON
 else
   echo '[]'
 fi`)
 
+const codexLog = path.join(tmp, 'codex.log')
 const codex = script('codex', `
+printf '%s\\n' "$*" >> "${codexLog}"
 cat <<'JSON'
 {"tierLabel":"Plus","usageStatusText":"","authHelpText":"Run \`codex login\` to authenticate.","todayPrompts":1,"todayTotalTokens":400,
  "limits":[{"label":"5h window","percent":0.25,"resetsAt":"2026-11-15T20:00:00Z"},
@@ -70,12 +86,34 @@ cat <<'JSON'
            {"label":"Fable Weekly","percent":0.08,"resetsAt":"2026-11-20T00:00:00Z"}]}
 JSON`)
 
+// Isolate offline tests from any host language_server processes.
+script('ps', 'printf "%s" "${FAKE_PS_OUTPUT:-}"')
+
+const agyLog = path.join(tmp, 'agy.log')
+script('agy', `
+printf '%s\\n' "$*" >> "${agyLog}"
+if [ -n "\${FAKE_AGY_RENEW_FILE:-}" ] && [ -n "\${FAKE_AGY_RENEW_BODY:-}" ]; then
+  printf '%s' "$FAKE_AGY_RENEW_BODY" > "$FAKE_AGY_RENEW_FILE"
+fi
+if [ -n "\${FAKE_AGY_OUTPUT:-}" ]; then
+  printf '%s\\n' "$FAKE_AGY_OUTPUT"
+  exit 0
+fi
+exit 1`)
+
 // A fake Secret Service client: logs its argv and stdin, answers by mode.
 const secretLog = path.join(tmp, 'secret-tool.log')
 script('secret-tool', `
 printf '%s\\n' "$*" >> "${secretLog}"
 case "$1" in
   lookup)
+    if [ "$3" = "gemini" ]; then
+      if [ -n "\${FAKE_AG_SECRET:-}" ]; then
+        printf '%s\\n' "$FAKE_AG_SECRET"
+        exit 0
+      fi
+      exit 1
+    fi
     case "$FAKE_SECRET_MODE" in
       key) printf '%s\\n' "$FAKE_SECRET_VALUE"; exit 0 ;;
       hang) sleep 10; exit 0 ;;
@@ -93,10 +131,13 @@ const baseEnv = Object.assign({}, process.env, {
   XDG_STATE_HOME: path.join(home, '.local/state'),
   XDG_CONFIG_HOME: path.join(home, '.config'),
   XDG_DATA_HOME: path.join(home, '.local/share'),
+  XDG_CACHE_HOME: path.join(home, '.cache'),
   PATH: bin + ':/usr/bin:/bin'
 })
 for (const name of ['OPENROUTER_API_KEY', 'OPENROUTER_AUTH_FILE', 'OPENROUTER_MANAGEMENT_KEY', 'GROK_HOME', 'GROK_BOT_HOME',
-  'FAKE_SECRET_MODE', 'FAKE_SECRET_VALUE', 'STUB_ROUTES', 'STUB_LOG', 'STUB_NOW']) {
+  'CODEX_HOME', 'CODEX_ACCESS_TOKEN', 'ANTIGRAVITY_HOME', 'FAKE_SECRET_MODE', 'FAKE_SECRET_VALUE',
+  'FAKE_AG_SECRET', 'FAKE_PS_OUTPUT', 'FAKE_AGY_OUTPUT', 'FAKE_AGY_RENEW_FILE', 'FAKE_AGY_RENEW_BODY',
+  'FAKE_OPENCODE_SERVICE', 'FAKE_OPENCODE_STANDALONE_FAIL', 'STUB_ROUTES', 'STUB_LOG', 'STUB_NOW']) {
   delete baseEnv[name]
 }
 
@@ -110,6 +151,9 @@ function run(options) {
   fs.writeFileSync(logFile, '')
   fs.writeFileSync(secretLog, '')
   fs.writeFileSync(inheritLog, '')
+  fs.writeFileSync(opencodeLog, '')
+  fs.writeFileSync(codexLog, '')
+  fs.writeFileSync(agyLog, '')
   const env = Object.assign({}, baseEnv, opts.env || {}, {
     STUB_ROUTES: routesFile,
     STUB_LOG: logFile,
@@ -117,14 +161,21 @@ function run(options) {
   })
   const args = ['-r', path.join(repo, 'scripts/test-https-stub.js'), path.join(repo, 'scripts/collect.js'),
     '--opencode', opencode, '--claude', claude, '--codex', codex,
-    '--grok-home', opts.grokHome || grokHome, '--bot-home', opts.botHome || emptyBot].concat(opts.args || [])
+    '--grok-home', opts.grokHome || grokHome, '--bot-home', opts.botHome || emptyBot,
+    '--antigravity-home', opts.antigravityHome || emptyAntigravity].concat(opts.args || [])
   const output = execFileSync(process.execPath, args, { encoding: 'utf8', env: env, timeout: 30000 })
   const doc = JSON.parse(output)
   const byId = {}
   for (const provider of doc.providers) byId[provider.id] = provider
   const calls = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(function(line) { return JSON.parse(line) })
   const secretCalls = fs.readFileSync(secretLog, 'utf8').split('\n').filter(Boolean)
-  return { output: output, doc: doc, byId: byId, or: byId.openrouter, calls: calls, secretCalls: secretCalls }
+  const opencodeCalls = fs.readFileSync(opencodeLog, 'utf8').split('\n').filter(Boolean)
+  const codexCalls = fs.readFileSync(codexLog, 'utf8').split('\n').filter(Boolean)
+  const agyCalls = fs.readFileSync(agyLog, 'utf8').split('\n').filter(Boolean)
+  return {
+    output: output, doc: doc, byId: byId, or: byId.openrouter,
+    calls: calls, secretCalls: secretCalls, opencodeCalls: opencodeCalls, codexCalls: codexCalls, agyCalls: agyCalls
+  }
 }
 
 function urls(result) {
@@ -511,7 +562,7 @@ try {
     clearKeyFile()
   })
 
-  test('Grok Bot alone shows Grok with both meters', function() {
+  test('Grok Bot alone shows only Grok Bot weekly (no empty 0% placeholder)', function() {
     const botDir = path.join(tmp, 'bot')
     fs.mkdirSync(botDir, { recursive: true })
     const later = Math.max(Date.now(), NOW) + 3 * 86400000
@@ -524,14 +575,279 @@ try {
     assert.strictEqual(grok.error, '')
     assert.strictEqual(grok.source, 'grok-bot')
     assert.strictEqual(grok.tier, 'SuperGrok', 'plan label from the Bot reading')
-    assert.deepStrictEqual(grok.limits.map(function(l) { return l.key }), ['weekly', 'bot'])
-    assert.strictEqual(grok.limits[0].detail, 'Weekly limit')
-    assert.strictEqual(grok.limits[0].percent, 0)
-    assert.strictEqual(grok.limits[0].resetsAt, 0)
+    assert.deepStrictEqual(grok.limits.map(function(l) { return l.key }), ['bot'])
+    assert.strictEqual(grok.limits[0].detail, 'Grok Bot weekly')
+    assert.strictEqual(grok.limits[0].percent, 42)
     assert.strictEqual(grok.limits[0].stale, false)
-    assert.strictEqual(grok.limits[1].detail, 'Grok Bot weekly')
-    assert.strictEqual(grok.limits[1].percent, 42)
-    assert.strictEqual(grok.limits[1].stale, false)
+  })
+
+  test('Codex direct-first reads chatgpt.com/backend-api/wham/usage with parity and falls back when expired', function() {
+    const codexDir = path.join(tmp, 'codex-home')
+    fs.mkdirSync(codexDir, { recursive: true })
+    const makeJwt = function(expSec) {
+      const h = Buffer.from(JSON.stringify({ alg: 'RS256' })).toString('base64url')
+      const p = Buffer.from(JSON.stringify({ exp: expSec })).toString('base64url')
+      return h + '.' + p + '.sig'
+    }
+    const validToken = makeJwt(Math.floor((NOW + 3600000) / 1000))
+    fs.writeFileSync(path.join(codexDir, 'auth.json'), JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: { access_token: validToken, account_id: 'acct_demo' }
+    }))
+    const whamUrl = 'GET https://chatgpt.com/backend-api/wham/usage'
+    const r = run({
+      env: { CODEX_HOME: codexDir },
+      routes: {
+        [whamUrl]: {
+          status: 200,
+          body: {
+            plan_type: 'plus',
+            rate_limit: {
+              primary_window: { used_percent: 25, limit_window_seconds: 18000, reset_at: Math.floor(Date.UTC(2026, 10, 15, 20) / 1000) },
+              secondary_window: { used_percent: 50, limit_window_seconds: 604800, reset_at: Math.floor(Date.UTC(2026, 10, 20) / 1000) }
+            },
+            code_review_rate_limit: {
+              primary_window: { used_percent: 10, limit_window_seconds: 604800, reset_at: Math.floor(Date.UTC(2026, 10, 20) / 1000) }
+            },
+            additional_rate_limits: [{
+              limit_name: 'o3',
+              metered_feature: 'o3',
+              rate_limit: { primary_window: { used_percent: 8, limit_window_seconds: 604800, reset_at: Math.floor(Date.UTC(2026, 10, 20) / 1000) } }
+            }]
+          }
+        }
+      }
+    })
+    assert.strictEqual(r.byId.codex.source, 'codex-direct')
+    assert.strictEqual(r.byId.codex.tier, 'Plus')
+    assert.deepStrictEqual(r.byId.codex.limits.map(function(l) { return l.key }), ['session', 'weekly', 'scoped-weekly', 'scoped-review'])
+    assert.strictEqual(r.byId.codex.limits[0].detail, 'Session (5-hour)')
+    assert.strictEqual(r.byId.codex.limits[1].detail, 'Weekly (7-day)')
+    assert.strictEqual(r.byId.codex.limits[2].detail, 'o3 Weekly')
+    assert.strictEqual(r.byId.codex.limits[3].detail, 'Code review Weekly')
+    assert.deepStrictEqual(r.codexCalls, [], 'no codex subprocess on direct hit')
+    assert.strictEqual(r.calls[0].headers['chatgpt-account-id'], 'acct_demo')
+    assert.strictEqual(r.output.indexOf(validToken), -1, 'token never appears in output')
+
+    // Expired JWT skips direct and falls back to the CLI without touching the network.
+    const expiredToken = makeJwt(Math.floor((NOW + 30000) / 1000))
+    fs.writeFileSync(path.join(codexDir, 'auth.json'), JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: { access_token: expiredToken }
+    }))
+    const fallback = run({ env: { CODEX_HOME: codexDir }, routes: {} })
+    assert.strictEqual(fallback.byId.codex.source, 'omarchy-agent-usage')
+    assert.strictEqual(fallback.calls.length, 0, 'expired JWT makes no HTTP call')
+    assert.strictEqual(fallback.codexCalls.length, 1, 'falls back to omarchy-agent-usage-codex')
+  })
+
+  test('Grok direct-first reads cli-chat-proxy.grok.com and borrows tier/version from the log', function() {
+    const gDir = path.join(tmp, 'grok-direct')
+    fs.mkdirSync(path.join(gDir, 'logs'), { recursive: true })
+    const grokSecret = 'xai-demo-secret-token-12345'
+    fs.writeFileSync(path.join(gDir, 'auth.json'), JSON.stringify({
+      'https://auth.x.ai': { key: grokSecret, expires_at: new Date(NOW + 3600000).toISOString(), user_id: 'user_42' }
+    }))
+    fs.writeFileSync(path.join(gDir, 'logs', 'unified.jsonl'), JSON.stringify({
+      msg: 'billing: fetched credits config',
+      ver: '0.9.1',
+      ts: new Date(NOW - 3600000).toISOString(),
+      ctx: {
+        subscriptionTier: 'SuperGrok',
+        config: { creditUsagePercent: 10, currentPeriod: { type: 'WEEK', start: new Date(NOW - 86400000).toISOString(), end: new Date(NOW + 5 * 86400000).toISOString() } }
+      }
+    }) + '\n')
+    const billingUrl = 'GET https://cli-chat-proxy.grok.com/v1/billing?format=credits'
+    const r = run({
+      grokHome: gDir,
+      routes: {
+        [billingUrl]: {
+          status: 200,
+          body: {
+            config: {
+              creditUsagePercent: 37,
+              currentPeriod: { type: 'WEEK', start: new Date(NOW - 86400000).toISOString(), end: new Date(NOW + 5 * 86400000).toISOString() }
+            }
+          }
+        }
+      }
+    })
+    assert.strictEqual(r.byId.grok.source, 'grok-direct')
+    assert.strictEqual(r.byId.grok.tier, 'SuperGrok', 'tier borrowed from newest log line')
+    assert.strictEqual(r.byId.grok.limits[0].percent, 37)
+    assert.strictEqual(r.calls[0].headers['x-xai-token-auth'], 'xai-grok-cli')
+    assert.strictEqual(r.calls[0].headers['x-userid'], 'user_42')
+    assert.strictEqual(r.calls[0].headers['x-grok-client-version'], '0.9.1')
+    assert.strictEqual(r.output.indexOf(grokSecret), -1, 'grok token never leaks')
+
+    // Expired Grok token skips direct and falls back to the log line (10%).
+    fs.writeFileSync(path.join(gDir, 'auth.json'), JSON.stringify({
+      'https://auth.x.ai': { key: grokSecret, expires_at: new Date(NOW - 1000).toISOString(), user_id: 'user_42' }
+    }))
+    const fb = run({ grokHome: gDir, routes: {} })
+    assert.strictEqual(fb.byId.grok.source, 'grok-log')
+    assert.strictEqual(fb.byId.grok.limits[0].percent, 10)
+    assert.strictEqual(fb.calls.length, 0)
+  })
+
+  test('OpenCode uses --standalone first, checks service status before plain api, and supports direct SQLite reads', function() {
+    const ocApi = function(r) { return r.opencodeCalls.filter(function(c) { return c !== 'auth export' }) }
+    // 1. CLI path runs --standalone first and never auto-starts the shared service.
+    const rCli = run()
+    assert.strictEqual(rCli.byId.opencode.source, 'opencode-api')
+    assert.strictEqual(rCli.byId.opencode.limits[2].limited, true, 'limited flag preserved')
+    assert.deepStrictEqual(ocApi(rCli), ['api --standalone GET /api/experimental/usage/limits'])
+
+    // 2. When --standalone fails and service is NOT running, plain `api` is never called.
+    const rStopped = run({ env: { FAKE_OPENCODE_STANDALONE_FAIL: '1', FAKE_OPENCODE_SERVICE: '0' } })
+    assert.strictEqual(rStopped.byId.opencode.available, false)
+    assert.deepStrictEqual(ocApi(rStopped), ['api --standalone GET /api/experimental/usage/limits', 'service status'])
+
+    // 3. When --standalone fails and service IS running, plain `api` succeeds.
+    const rRunning = run({ env: { FAKE_OPENCODE_STANDALONE_FAIL: '1', FAKE_OPENCODE_SERVICE: '1' } })
+    assert.strictEqual(rRunning.byId.opencode.available, true)
+    assert.deepStrictEqual(ocApi(rRunning), [
+      'api --standalone GET /api/experimental/usage/limits',
+      'service status',
+      'api GET /api/experimental/usage/limits'
+    ])
+
+    // 4. Direct path via opencode.db (when sqlite3 is installed) skips opencode subprocess entirely.
+    const dbDir = path.join(home, '.local/share/opencode')
+    fs.mkdirSync(dbDir, { recursive: true })
+    const dbFile = path.join(dbDir, 'opencode.db')
+    const ocToken = 'oc-demo-access-token-999'
+    const credJson = JSON.stringify({
+      access: ocToken,
+      expires: NOW + 3600000,
+      metadata: { server: 'https://console.opencode.ai', orgID: 'org_demo', orgName: 'work' }
+    })
+    execFileSync('sqlite3', [dbFile,
+      'create table credential (integration_id text, active integer, value text);' +
+      "insert into credential values ('opencode', 1, '" + credJson.replace(/'/g, "''") + "');"
+    ])
+    const rDirect = run({
+      routes: {
+        'GET https://opencode.ai/zen/go/v1/usage': {
+          status: 200,
+          body: {
+            usage: {
+              rolling: { status: 'ok', percent: 10, resetsAt: new Date(NOW + 3600000).toISOString() },
+              weekly: { status: 'ok', percent: 20, resetsAt: new Date(NOW + 86400000).toISOString() },
+              monthly: { status: 'rate-limited', percent: 100, resetsAt: new Date(NOW + 10 * 86400000).toISOString() }
+            }
+          }
+        },
+        'GET https://opencode.ai/console/api/policies/current-budgets': {
+          status: 200,
+          body: [{ ruleID: 'console', limitDollars: 10, spentDollars: 2.5, resetsAt: new Date(NOW + 86400000).toISOString() }]
+        }
+      }
+    })
+    assert.strictEqual(rDirect.byId.opencode.source, 'opencode-direct')
+    assert.strictEqual(rDirect.byId.opencode.tier, 'work')
+    assert.strictEqual(rDirect.byId.opencode.limits.length, 3)
+    assert.strictEqual(rDirect.byId.opencode.limits[2].limited, true)
+    assert.strictEqual(rDirect.byId.opencode.budgets[0].id, 'console')
+    assert.strictEqual(rDirect.byId.opencode.budgets[0].percent, 25)
+    assert.deepStrictEqual(ocApi(rDirect), [], 'no opencode usage process spawned on direct hit')
+    assert.strictEqual(rDirect.output.indexOf(ocToken), -1, 'opencode token never leaks')
+    fs.rmSync(dbDir, { recursive: true, force: true })
+  })
+
+  test('Antigravity: Cloud Code OAuth with versioned ACP User-Agent, disabled bucket, and agy CLI fallback with 10m memo', function() {
+    const agDir = path.join(tmp, 'antigravity-home')
+    fs.mkdirSync(agDir, { recursive: true })
+    const agToken = 'ya29.demo-antigravity-token-111'
+    fs.writeFileSync(path.join(agDir, 'antigravity-oauth-token'), JSON.stringify({
+      token: { access_token: agToken, refresh_token: '1//demo-refresh', expiry: new Date(NOW + 3600000).toISOString() }
+    }))
+    const loadUrl = 'POST https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist'
+    const sumUrl = 'POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary'
+    const rCloud = run({
+      antigravityHome: agDir,
+      routes: {
+        [loadUrl]: { status: 200, body: { paidTier: { id: 'g1-pro-tier' }, cloudaicompanionProject: 'proj-demo' } },
+        [sumUrl]: {
+          status: 200,
+          body: {
+            groups: [
+              {
+                displayName: 'Gemini Models',
+                buckets: [
+                  { bucketId: 'gemini-weekly', displayName: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0.75, resetTime: '2026-11-26T00:00:00Z' },
+                  { bucketId: 'gemini-5h', displayName: 'Five Hour Limit Remaining', window: '5h', remainingFraction: 0.9, resetTime: '2026-11-19T17:00:00Z' }
+                ]
+              },
+              {
+                displayName: 'Claude and GPT models',
+                buckets: [
+                  { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z' }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    })
+    assert.strictEqual(rCloud.byId.antigravity.available, true)
+    assert.strictEqual(rCloud.byId.antigravity.tier, 'Google AI Pro')
+    assert.strictEqual(rCloud.byId.antigravity.source, 'antigravity-oauth (credentials-file)')
+    assert.deepStrictEqual(rCloud.byId.antigravity.limits.map(function(l) { return l.key }), ['session', 'weekly'])
+    assert.strictEqual(rCloud.byId.antigravity.limits[0].label, 'Session (5-hour)')
+    assert.ok(Math.abs(rCloud.byId.antigravity.limits[0].percent - 10) < 1e-6)
+    assert.strictEqual(rCloud.byId.antigravity.limits[1].label, 'Weekly (7-day)')
+    assert.ok(Math.abs(rCloud.byId.antigravity.limits[1].percent - 25) < 1e-6)
+    assert.strictEqual(rCloud.calls[0].headers['user-agent'], 'antigravity/acp/2.0.0')
+    assert.strictEqual(rCloud.output.indexOf(agToken), -1)
+
+    // Lapsed renewable token ("Limits paused") invokes `agy -p /usage` once, re-reads if renewed, and respects 10m memo.
+    const lapsedToken = 'ya29.lapsed-token-222'
+    const tokenFile = path.join(agDir, 'antigravity-oauth-token')
+    fs.writeFileSync(tokenFile, JSON.stringify({
+      token: { access_token: lapsedToken, refresh_token: '1//demo-refresh', expiry: new Date(NOW - 60000).toISOString() }
+    }))
+    const cliAnswer = JSON.stringify({
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                { id: 'gemini-5h', name: 'Five Hour', window: '5h', remaining_fraction: 0.85, reset_time: '2026-11-19T17:00:00Z' },
+                { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.6, reset_time: '2026-11-26T00:00:00Z', disabled: true }
+              ]
+            }
+          ]
+        }
+      }
+    })
+    const rCli1 = run({ antigravityHome: agDir, env: { FAKE_AGY_OUTPUT: cliAnswer } })
+    assert.strictEqual(rCli1.byId.antigravity.available, true)
+    assert.strictEqual(rCli1.byId.antigravity.source, 'antigravity-cli')
+    assert.strictEqual(rCli1.agyCalls.length, 1, 'agy ran once for lapsed renewable sign-in')
+    assert.ok(Math.abs(rCli1.byId.antigravity.limits[0].percent - 15) < 1e-6)
+    assert.strictEqual(rCli1.byId.antigravity.limits[1].percent, 100, 'disabled bucket counts as 100% used')
+    assert.strictEqual(rCli1.byId.antigravity.limits[1].limited, true)
+
+    // Within 10 minutes, the memo answers without spawning agy again.
+    const rCli2 = run({ antigravityHome: agDir, now: NOW + 60000, env: { FAKE_AGY_OUTPUT: cliAnswer } })
+    assert.strictEqual(rCli2.byId.antigravity.source, 'antigravity-cli')
+    assert.deepStrictEqual(rCli2.agyCalls, [], 'memo prevents re-running agy inside 10 minutes')
+
+    // A refused token (401) NEVER spawns agy.
+    fs.writeFileSync(tokenFile, JSON.stringify({
+      token: { access_token: agToken, refresh_token: '1//demo-refresh', expiry: new Date(NOW + 3600000).toISOString() }
+    }))
+    const rRefused = run({
+      antigravityHome: agDir,
+      now: NOW + 20 * 60000,
+      env: { FAKE_AGY_OUTPUT: cliAnswer },
+      routes: { [loadUrl]: { status: 401, body: {} } }
+    })
+    assert.strictEqual(rRefused.byId.antigravity.status, 'Sign-in expired')
+    assert.deepStrictEqual(rRefused.agyCalls, [], 'refused sign-in never starts agy')
   })
 
   test('set-management-key.sh stores via stdin only and refuses arguments', function() {
@@ -658,6 +974,56 @@ test('key names never carry the full label; scrub removes keys from text', funct
   assert.strictEqual(C.normalizeManagementKey('sk-or-v1 0123456789abcdef'), '')
   assert.strictEqual(C.normalizeManagementKey('short'), '')
   assert.strictEqual(C.pickMoney({ data: { label: 'x', limit: 10, limit_reset: 'daily', usage_daily: 2, usage_monthly: 9 } }).spend, 2)
+})
+
+const AG = require('./antigravity.js')
+
+test('UsageHosts allows only fixed HTTPS hosts for credentials', function() {
+  for (const host of ['openrouter.ai', 'api.anthropic.com', 'chatgpt.com', 'cli-chat-proxy.grok.com', 'opencode.ai', 'cloudcode-pa.googleapis.com', 'daily-cloudcode-pa.googleapis.com']) {
+    assert.strictEqual(C.isAllowedUsageHost('https://' + host + '/v1/test'), true, host + ' allowed')
+  }
+  assert.strictEqual(C.isAllowedUsageHost('http://openrouter.ai/api/v1/key'), false, 'plain http refused')
+  assert.strictEqual(C.isAllowedUsageHost('https://evil.example/v1/usage'), false, 'unknown host refused')
+  assert.strictEqual(C.isAllowedUsageHost('https://openrouter.ai.evil.example/v1'), false, 'subdomain spoof refused')
+  assert.strictEqual(C.isAllowedUsageHost('https://user@openrouter.ai/v1'), false, 'userinfo refused')
+  assert.strictEqual(C.isAllowedUsageHost('https://openrouter.ai:8443/v1'), false, 'custom port refused')
+})
+
+test('Antigravity pure helpers: keyring unwrapping, process/proc parsing, disabled buckets', function() {
+  const payload = JSON.stringify({ access_token: 'ya29.abc', refresh_token: '1//r', expiry_date: NOW + 1000 })
+  const b64 = 'go-keyring-base64:' + Buffer.from(payload, 'utf8').toString('base64')
+  const fromB64 = AG.parseCredentials(b64, 'secret-service')
+  assert.strictEqual(fromB64.accessToken, 'ya29.abc')
+  assert.strictEqual(fromB64.hasRefreshToken, true)
+
+  const hex = Buffer.from(b64, 'utf8').toString('hex')
+  const fromHex = AG.parseCredentials(hex, 'secret-service')
+  assert.strictEqual(fromHex.accessToken, 'ya29.abc')
+
+  const bare = AG.parseCredentials('ya29.baretoken', 'credentials-file')
+  assert.strictEqual(bare.accessToken, 'ya29.baretoken')
+
+  const procs = AG.parseProcessList([
+    '100 /usr/bin/node something',
+    '200 /opt/Antigravity/resources/bin/language_server --app_data_dir antigravity --https_server_port 41234',
+    '201 /opt/Antigravity/language_server_linux_x64 --csrf_token tok123 --app_data_dir antigravity --server_port 41235'
+  ].join('\n'))
+  assert.strictEqual(procs.length, 2)
+  assert.strictEqual(procs[0].pid, 201, 'csrf_token process ranked first')
+  assert.strictEqual(procs[0].csrfToken, 'tok123')
+  assert.deepStrictEqual(procs[0].hintPorts, [41235])
+
+  const tcp = [
+    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+    '   0: 0100007F:97CD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55555 1 0',
+    '   1: 0A00000A:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 66666 1 0'
+  ].join('\n')
+  const map = AG.parseProcNetTable(tcp, false)
+  assert.strictEqual(map.get('55555'), 0x97CD)
+  assert.strictEqual(map.has('66666'), false, 'non-loopback address ignored')
+
+  const dis = AG.usedPercent({ remainingFraction: 0.9, disabled: true })
+  assert.deepStrictEqual(dis, { percent: 100, limited: true }, 'disabled bucket counts as used up')
 })
 
 process.stdout.write('all collector tests passed\n')

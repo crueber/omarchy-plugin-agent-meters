@@ -6,7 +6,8 @@
 // whole file is unit-testable with plain Node.
 
 var CACHE_VERSION = 1
-var PROVIDER_ORDER = ["openrouter", "opencode", "grok", "codex", "claude"]
+var PROVIDER_ORDER = ["openrouter", "opencode", "grok", "codex", "claude", "antigravity"]
+var PAUSED_STATUSES = { "Sign-in expired": true, "Limits paused": true }
 var AUTO_MIN_MS = 60000
 var FORCE_MIN_MS = 30000
 var FAILURE_CAP_MS = 600000
@@ -352,14 +353,91 @@ function orderedProviders(providers, visibility, orderValue) {
   return out
 }
 
-// The panel lists the available agents in order, then OpenRouter even when it
-// has no key or limits: its section explains how to set up a management key,
-// and the bar never sees that entry — it draws visibleProviders, which needs
-// `available`.
-function panelProviders(list, providers) {
+// The panel lists the shown agents in order (hidden agents leave the panel
+// too and are re-enabled in Settings). When at least one agent is shown and
+// OpenRouter is neither available nor switched off, its setup section still
+// appears last so a management key can be set from the panel.
+function panelProviders(list, providers, visibility) {
   var out = (list || []).slice()
+  if (visibility && visibility.openrouter === false) return out
+  var openrouter = providerById(providers, "openrouter")
+  if (openrouter && openrouter.available !== true && out.indexOf(openrouter) < 0 && out.length > 0) out.push(openrouter)
+  return out
+}
+
+// The settings view lists every detected agent (including hidden ones so they
+// can be switched back on) plus OpenRouter when it has no key yet.
+function settingsProviders(available, providers) {
+  var out = (available || []).slice()
   var openrouter = providerById(providers, "openrouter")
   if (openrouter && openrouter.available !== true && out.indexOf(openrouter) < 0) out.push(openrouter)
+  return out
+}
+
+// Merge a fresh provider list over the previous one:
+// - a failed read with no numbers keeps the last good numbers and gains the
+//   fresh error/hint/tier/status/activity;
+// - a paused/expired read ("Sign-in expired" / "Limits paused", no error, no
+//   numbers) keeps the previous limits marked stale so the last known state
+//   stays visible until the agent refreshes its own sign-in.
+function mergeProviders(oldList, newList) {
+  var out = []
+  var fresh = newList || []
+  for (var i = 0; i < fresh.length; i++) {
+    var next = fresh[i]
+    var old = providerById(oldList, next.id)
+    var hasNumbers = (next.limits && next.limits.length > 0) || next.money !== null || (next.budgets && next.budgets.length > 0)
+    if (!hasNumbers && old && old.available) {
+      if (next.error !== "") {
+        var activity = next.activity && (next.activity.prompts > 0 || next.activity.tokens > 0 || next.activity.totalPrompts > 0)
+          ? next.activity : old.activity
+        out.push({
+          id: old.id,
+          name: old.name,
+          available: old.available,
+          tier: next.tier !== "" ? next.tier : old.tier,
+          status: next.status !== "" ? next.status : old.status,
+          hint: next.hint,
+          error: next.error,
+          source: old.source,
+          keySource: next.keySource,
+          limits: old.limits,
+          activity: activity,
+          money: old.money,
+          budgets: old.budgets
+        })
+        continue
+      }
+      if (PAUSED_STATUSES[next.status] === true && old.limits && old.limits.length > 0) {
+        var staleLimits = []
+        for (var j = 0; j < old.limits.length; j++) {
+          var l = old.limits[j]
+          staleLimits.push({
+            key: l.key, label: l.label, short: l.short, detail: l.detail,
+            percent: l.percent, resetsAt: l.resetsAt, stale: true,
+            amount: l.amount, limited: l.limited === true
+          })
+        }
+        out.push({
+          id: next.id,
+          name: next.name,
+          available: true,
+          tier: next.tier !== "" ? next.tier : old.tier,
+          status: next.status,
+          hint: next.hint,
+          error: "",
+          source: next.source,
+          keySource: next.keySource,
+          limits: staleLimits,
+          activity: next.activity,
+          money: next.money,
+          budgets: next.budgets
+        })
+        continue
+      }
+    }
+    out.push(next)
+  }
   return out
 }
 
@@ -1026,6 +1104,14 @@ function autoDelayMs(fetchedAt, attemptedAt, failures, refreshMs, nowMs) {
   var last = Math.max(Number(fetchedAt) || 0, Number(attemptedAt) || 0)
   if (last <= 0) return 250
   return Math.max(250, last + interval - now)
+}
+
+function canFetch(lastAttemptMs, nowMs, manual) {
+  var last = Number(lastAttemptMs) || 0
+  var now = Number(nowMs) || Date.now()
+  var floor = manual ? FORCE_MIN_MS : AUTO_MIN_MS
+  if (isFinite(last) && last > 0 && now - last < floor) return false
+  return true
 }
 
 var pollState = { leader: null, heartbeat: 0, fetchedAt: 0, attemptedAt: 0, failures: 0, seq: 0, result: null, expires: 0 }

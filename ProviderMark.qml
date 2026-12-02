@@ -14,6 +14,7 @@ Item {
   implicitHeight: Math.round(markSize)
 
   function markFile(id) {
+    if (id === "antigravity") return "Antigravity"
     if (id === "claude") return "Claude"
     if (id === "codex") return "Codex"
     if (id === "grok") return "Grok"

@@ -41,6 +41,7 @@ Panel {
   readonly property string authFile: String(setting("authFile", ""))
   readonly property string grokHome: String(setting("grokHome", ""))
   readonly property string botHome: String(setting("botHome", ""))
+  readonly property string antigravityHome: String(setting("antigravityHome", ""))
   readonly property string opencodeCommand: String(setting("opencodeCommand", ""))
   readonly property string codexCommand: String(setting("codexCommand", ""))
   readonly property string claudeCommand: String(setting("claudeCommand", ""))
@@ -56,7 +57,8 @@ Panel {
     grok: setting("showGrok", true) !== false,
     opencode: setting("showOpencode", true) !== false,
     openrouter: setting("showOpenrouter", true) !== false,
-    codex: setting("showCodex", true) !== false
+    codex: setting("showCodex", true) !== false,
+    antigravity: setting("showAntigravity", true) !== false
   })
   // Written by the panel's reorder controls; comma-separated agent ids. Kept
   // writable so a move repaints immediately, before shell.json reloads.
@@ -102,6 +104,8 @@ Panel {
   property bool gotOutput: false
   property double lastFetchMs: 0
   property double lastAttemptMs: 0
+  property double lastManualAttemptMs: 0
+  property bool refreshCoolingDown: false
   property int fetchFailures: 0
   property double nowMs: Date.now()
 
@@ -109,14 +113,16 @@ Panel {
   property bool pollLeader: false
   property int consumedSeq: 0
 
-  // The agents the bar may draw: available ones in providerOrder order.
+  // Every detected agent in providerOrder order.
   readonly property var availableProviders: Model.orderedProviders(providers, {}, providerOrder)
-  // The panel also lists OpenRouter when it has no key, so the management key
-  // can be set there. The bar never receives that entry.
-  readonly property var panelProviders: Model.panelProviders(availableProviders, providers)
+  // Shown agents only (used by the bar).
   readonly property var visibleProviders: Model.shownProviders(availableProviders, visibility)
+  // Main panel lists shown agents only (hidden agents leave the panel too);
+  // settings view lists all detected agents so hidden ones can be re-enabled.
+  readonly property var panelProviders: Model.panelProviders(visibleProviders, providers, visibility)
+  readonly property var settingsProviders: Model.settingsProviders(availableProviders, providers)
   readonly property int hiddenCount: Math.max(0, availableProviders.length - visibleProviders.length)
-  readonly property var openrouterProvider: Model.providerById(panelProviders, "openrouter")
+  readonly property var openrouterProvider: Model.providerById(settingsProviders, "openrouter")
   readonly property bool keyStored: openrouterProvider !== null
     && (openrouterProvider.keySource === "secret-service" || openrouterProvider.keySource === "file")
   readonly property bool keyFromEnv: openrouterProvider !== null && openrouterProvider.keySource === "env"
@@ -336,35 +342,10 @@ Panel {
     return null
   }
 
-  // A failed provider read keeps its last good numbers and gains the error, so
-  // one endpoint being down does not blank the whole widget.
+  // A failed provider read keeps its last good numbers and gains the error;
+  // a paused/expired read keeps the previous limits marked stale.
   function mergeProviders(oldList, newList) {
-    var out = []
-    for (var i = 0; i < newList.length; i++) {
-      var next = newList[i]
-      var old = findProvider(oldList, next.id)
-      if (next.error !== "" && old && old.available) {
-        var merged = {
-          id: old.id,
-          name: old.name,
-          available: old.available,
-          tier: next.tier !== "" ? next.tier : old.tier,
-          status: next.status !== "" ? next.status : old.status,
-          hint: next.hint,
-          error: next.error,
-          source: old.source,
-          keySource: next.keySource,
-          limits: old.limits,
-          activity: old.activity,
-          money: old.money,
-          budgets: old.budgets
-        }
-        out.push(merged)
-      } else {
-        out.push(next)
-      }
-    }
-    return out
+    return Model.mergeProviders(oldList, newList)
   }
 
   function loadCache(raw) {
@@ -416,6 +397,7 @@ Panel {
     if (root.authFile !== "") command += " --auth-file " + Model.shellQuote(root.authFile)
     if (root.grokHome !== "") command += " --grok-home " + Model.shellQuote(root.grokHome)
     if (root.botHome !== "") command += " --bot-home " + Model.shellQuote(root.botHome)
+    if (root.antigravityHome !== "") command += " --antigravity-home " + Model.shellQuote(root.antigravityHome)
     if (root.opencodeCommand !== "") command += " --opencode " + Model.shellQuote(root.opencodeCommand)
     if (root.codexCommand !== "") command += " --codex " + Model.shellQuote(root.codexCommand)
     if (root.claudeCommand !== "") command += " --claude " + Model.shellQuote(root.claudeCommand)
@@ -428,16 +410,24 @@ Panel {
     return command
   }
 
+  function clearManualCooldown() {
+    manualCooldownTimer.stop()
+    root.lastManualAttemptMs = 0
+    root.refreshCoolingDown = false
+  }
+
   function requestFetch(kind) {
     if (!root.pollLeader || fetchProc.running) return
-    var last = Math.max(root.lastAttemptMs, Model.pollState.attemptedAt)
-    var floor = kind === "manual" ? Model.FORCE_MIN_MS : Model.AUTO_MIN_MS
-    if (last > 0 && Date.now() - last < floor) return
-    spawnFetch()
+    var manual = kind === "manual"
+    // Manual refreshes are throttled only against recent manual refreshes so
+    // an automatic background poll never silently swallows a Refresh click.
+    var since = manual ? root.lastManualAttemptMs : Math.max(root.lastAttemptMs, Model.pollState.attemptedAt)
+    if (!Model.canFetch(since, Date.now(), manual)) return
+    spawnFetch(manual)
   }
 
   function refreshNow() {
-    if (root.lastAttemptMs > 0 && Date.now() - root.lastAttemptMs < Model.FORCE_MIN_MS) return
+    if (root.busy || root.refreshCoolingDown) return
     requestFetch("manual")
   }
 
@@ -499,6 +489,7 @@ Panel {
   // panel's status and numbers catch up while the user is looking at them.
   function refreshAfterKeyChange() {
     root.nowMs = Date.now()
+    root.clearManualCooldown()
     if (!root.pollLeader) {
       keyRetryTimer.stop()
       return
@@ -510,7 +501,7 @@ Panel {
       return
     }
     keyRetryTimer.stop()
-    spawnFetch()
+    spawnFetch(false)
   }
 
   function finishKeyAction() {
@@ -518,8 +509,14 @@ Panel {
     if (root.keyPhase === "reading") root.keyPhase = ""
   }
 
-  function spawnFetch() {
-    root.lastAttemptMs = Date.now()
+  function spawnFetch(manual) {
+    var started = Date.now()
+    root.lastAttemptMs = started
+    if (manual === true) {
+      root.lastManualAttemptMs = started
+      root.refreshCoolingDown = true
+      manualCooldownTimer.restart()
+    }
     root.gotOutput = false
     root.stderrText = ""
     writeCache()
@@ -703,6 +700,14 @@ Panel {
     id: keyRetryTimer
     interval: 2000
     onTriggered: root.refreshAfterKeyChange()
+  }
+
+  // Visible 30-second cooldown after a manual Refresh click (separate from
+  // automatic background polls).
+  Timer {
+    id: manualCooldownTimer
+    interval: Model.FORCE_MIN_MS
+    onTriggered: root.refreshCoolingDown = false
   }
 
   Timer {
@@ -1007,10 +1012,11 @@ Panel {
                 PanelActionButton {
                   visible: !root.settingsOpen
                   iconText: "󰑐"
-                  tooltipText: root.busy ? "Refreshing…" : "Refresh (r)"
+                  tooltipText: root.busy ? "Refreshing…"
+                    : (root.refreshCoolingDown ? "Refreshed just now — available again shortly" : "Refresh (r)")
                   foreground: root.foreground
                   fontFamily: root.fontFamily
-                  enabled: !root.busy
+                  enabled: !root.busy && !root.refreshCoolingDown
                   onClicked: root.refreshNow()
                 }
 
@@ -1030,12 +1036,14 @@ Panel {
           Column {
             visible: root.panelProviders.length === 0 && !root.settingsOpen
             width: parent.width
-            spacing: Style.space(4)
+            spacing: Style.space(6)
 
             Text {
               textFormat: Text.PlainText
               width: parent.width
-              text: root.errorText !== "" ? "No agent found" : "Looking for agents"
+              text: root.availableProviders.length > 0
+                ? "All agents hidden"
+                : (root.errorText !== "" ? "No agent found" : "Looking for agents")
               color: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.subtitle
@@ -1045,13 +1053,48 @@ Panel {
             Text {
               textFormat: Text.PlainText
               width: parent.width
-              text: root.errorText !== ""
-                ? root.errorText
-                : "Sign in to Claude Code, Grok or OpenCode, or add an OpenRouter key, and that agent appears here."
+              text: root.availableProviders.length > 0
+                ? (root.hiddenCount + (root.hiddenCount === 1
+                    ? " detected agent is switched off. Re-enable agents in Settings."
+                    : " detected agents are switched off. Re-enable agents in Settings."))
+                : (root.errorText !== ""
+                    ? root.errorText
+                    : "Sign in to OpenCode, Grok, Codex, Claude or Antigravity, or add an OpenRouter key, and that agent appears here.")
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.WordWrap
+            }
+
+            Rectangle {
+              visible: root.availableProviders.length > 0
+              implicitWidth: openSettingsLabel.implicitWidth + Style.space(16)
+              implicitHeight: openSettingsLabel.implicitHeight + Style.space(8)
+              radius: Style.cornerRadius
+              color: openSettingsArea.containsMouse
+                ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                : root.track
+              border.width: 1
+              border.color: openSettingsArea.containsMouse ? Commons.Color.accent : "transparent"
+
+              Text {
+                id: openSettingsLabel
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: "Open Settings…"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+
+              MouseArea {
+                id: openSettingsArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.settingsOpen = true
+              }
             }
           }
 
@@ -1088,7 +1131,7 @@ Panel {
             PanelSectionHeader {
               foreground: root.foreground
               fontFamily: root.fontFamily
-              text: "Agents in the bar"
+              text: "Agents"
             }
 
             Column {
@@ -1096,7 +1139,7 @@ Panel {
               spacing: Style.space(6)
 
               Repeater {
-                model: root.panelProviders
+                model: root.settingsProviders
 
                 delegate: Row {
                   width: parent.width
@@ -1137,7 +1180,7 @@ Panel {
             Text {
               textFormat: Text.PlainText
               width: parent.width
-              text: "A hidden agent stays out of the bar but remains listed here and in the agent list."
+              text: "Hidden agents stay out of the bar and panel; re-enable them here."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
@@ -1580,7 +1623,6 @@ Panel {
             var parts = []
             if (section.provider.tier !== "") parts.push(section.provider.tier)
             if (section.provider.status !== "") parts.push(section.provider.status)
-            if (!root.isShown(section.provider.id)) parts.push("Hidden from bar")
             return parts.join(" · ")
           }
           color: section.provider && section.provider.status !== "" && sectionWindows().length === 0
