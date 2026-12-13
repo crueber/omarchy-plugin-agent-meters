@@ -1,9 +1,9 @@
 .pragma library
 
 // Pure helpers for the Agent Meters widget: parsing the collector's provider
-// list, window/state computation, OpenRouter cycle comparison, cache handling
-// and the multi-monitor poll coordination. No QML imports and no I/O, so the
-// whole file is unit-testable with plain Node.
+// list, window/state computation, dynamic (pace) thresholds, OpenRouter cycle
+// comparison, cache handling and the multi-monitor poll coordination. No QML
+// imports and no I/O, so the whole file is unit-testable with plain Node.
 
 var CACHE_VERSION = 1
 var PROVIDER_ORDER = ["openrouter", "opencode", "grok", "codex", "claude", "antigravity"]
@@ -16,8 +16,18 @@ var MAX_AVERAGE_MONTHS = 12
 var DEFAULT_AVERAGE_MONTHS = 2
 var DEFAULT_KEY_ROWS = 3
 var MAX_KEY_ROWS = 12
+var MAX_PROVIDERS = 32
 var MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 var ACCOUNT_LABEL = "All keys"
+
+// Dynamic ("pace") thresholds, mirroring the Mac app's settings defaults.
+var PACE_DEFAULTS = { warn: 100, critical: 150, ignoreUsage: 15, lockTime: 15 }
+var PACE_SESSION_MS = 5 * 3600000
+var PACE_DAY_MS = 86400000
+var PACE_WEEK_MS = 7 * PACE_DAY_MS
+var PACE_MAX_WINDOW_MS = 400 * PACE_DAY_MS
+var PACE_MAX_LOCKS = 96
+var PACE_MIN_ELAPSED = 0.001
 
 // ----------------------------------------------------------------- sanitizers
 
@@ -39,13 +49,37 @@ function clampInt(value, low, high, fallback) {
 
 function text(value, max) {
   if (typeof value !== "string") return ""
+  // C0/C1 controls (newline and tab excepted) are dropped at the boundary: a
+  // label or error from a collector or a file must not carry a terminal escape
+  // into the `agent-meters text` IPC.
   return value.slice(0, max || 200)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, " ")
 }
 
 // Omarchy-owned components render plain text only when told to; neutralise
 // markup-shaped data at the boundary instead of trusting every sink.
 function plain(value, max) {
   return text(value, max).replace(/</g, "\u2039").replace(/>/g, "\u203a")
+}
+
+// Key-shaped runs, masked in text that came from a collector's stderr before
+// it is cached or shown. Only the value is replaced, so ordinary error prose
+// survives; the pairs are applied in order (specific before generic).
+var SCRUB_RULES = [
+  [/\bsk-or-[A-Za-z0-9_-]+/g, "sk-or-\u2026"],
+  [/\bsk-[A-Za-z0-9_-]{8,}/g, "sk-\u2026"],
+  [/\bya29\.[A-Za-z0-9._-]+/g, "ya29.\u2026"],
+  [/\b(authorization|proxy-authorization)(\s*[:=]\s*)[^\n,;]+/gi, "$1$2\u2026"],
+  [/\bBearer\s+[^\s,;<>]+/gi, "Bearer \u2026"],
+  [/\b(access_token|refresh_token|id_token|api_key|apikey|x-api-key|client_secret|management_key|openrouter_management_key)(\s*["']?\s*[:=]\s*["']?)[^\s"',;&<>]+/gi, "$1$2\u2026"]
+]
+
+// Display-safe collector stderr: text with key-shaped values masked, then
+// neutralised like any other display string.
+function scrubText(value, max) {
+  var out = text(value, max)
+  for (var i = 0; i < SCRUB_RULES.length; i++) out = out.replace(SCRUB_RULES[i][0], SCRUB_RULES[i][1])
+  return plain(out, max)
 }
 
 function dateMs(value) {
@@ -168,6 +202,318 @@ function intervalName(value) {
   return "Monthly"
 }
 
+// ------------------------------------------------------------- pace (dynamic)
+//
+// Dynamic thresholds color a window by how fast it is being used rather than
+// how full it is:
+//
+//   pace = used % ÷ elapsed % of the window × 100
+//
+// At 100% the window runs out exactly when it resets; 40% two days into a week
+// is 140%. Either every window is paced or none is (`dynamicThresholds`); the
+// panel passes `options.pace` only when the mode is on, and `warnPercent` /
+// `criticalPercent` are then unused. Per window:
+//   1. critical — the source marks it `limited`, or a capped window is at 100%
+//   2. normal   — no length, no reset time, it has reset since, or no elapsed
+//   3. the last `lockTime`% of the time uses the reading from just before that
+//      point (`paceLocks`), so a final burst neither colors nor clears it
+//   4. normal   — less than `ignoreUsage`% used (an early burst never colors)
+//   5. critical at pace ≥ `critical`, warning at pace ≥ `warn`, else normal
+// Time is measured at the reading's own time (the limit's `readAt`, else the
+// provider's), so a failed refresh doesn't calm a window down as the clock
+// moves on; a `readAt` from before the window began is not its reading, and
+// `now` is used instead. Ported from the Agentic Apple's `Logic/Pace.swift`.
+
+function paceClean(value, low, high, fallback) {
+  var n = number(value)
+  if (n === null) return fallback
+  return clamp(n, low, high)
+}
+
+// The rule's four percents, each clamped; a non-finite one takes the default.
+function paceRule(value) {
+  var source = value && typeof value === "object" ? value : {}
+  return {
+    warn: paceClean(source.warn, 1, 1000, PACE_DEFAULTS.warn),
+    critical: paceClean(source.critical, 1, 1000, PACE_DEFAULTS.critical),
+    ignoreUsage: paceClean(source.ignoreUsage, 0, 99, PACE_DEFAULTS.ignoreUsage),
+    lockTime: paceClean(source.lockTime, 0, 90, PACE_DEFAULTS.lockTime)
+  }
+}
+
+// A source's window length: finite, > 0, at most 400 days, else 0 (unknown).
+function validWindowMs(value) {
+  var n = number(value)
+  if (n === null || n <= 0 || n > PACE_MAX_WINDOW_MS) return 0
+  return Math.round(n)
+}
+
+// A reading time: an epoch in ms after 0 (or a date string), else 0 (unknown).
+function validReadAt(value) {
+  var n = number(value)
+  if (n !== null && n <= 0) return 0
+  return dateMs(value)
+}
+
+// The calendar month ending at `resetsAt` (UTC); 30 days when unknown.
+function paceMonthMs(resetsAt) {
+  var end = number(resetsAt)
+  if (end === null || end <= 0) return 30 * PACE_DAY_MS
+  var date = new Date(end)
+  var year = date.getUTCFullYear()
+  var month = date.getUTCMonth() - 1
+  if (month < 0) {
+    month += 12
+    year -= 1
+  }
+  var lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate()
+  var day = Math.min(date.getUTCDate(), lastDay)
+  var start = Date.UTC(year, month, day, date.getUTCHours(), date.getUTCMinutes(),
+    date.getUTCSeconds(), date.getUTCMilliseconds())
+  var span = end - start
+  return span > 0 ? Math.round(span) : 30 * PACE_DAY_MS
+}
+
+// A reset interval's length ("monthly", "weekly", "daily", "day", …); null
+// when the interval has no known length.
+function paceIntervalMs(interval, resetsAt) {
+  var value = String(interval || "").toLowerCase()
+  if (value.indexOf("month") >= 0) return paceMonthMs(resetsAt)
+  if (value.indexOf("week") >= 0) return PACE_WEEK_MS
+  if (value.indexOf("day") >= 0 || value.indexOf("daily") >= 0) return PACE_DAY_MS
+  return null
+}
+
+// The share (0…1) of the window gone at `at`; null without a length or reset.
+function paceElapsed(resetsAt, windowMs, at) {
+  var end = number(resetsAt)
+  var length = number(windowMs)
+  var when = number(at)
+  if (end === null || end <= 0 || length === null || length <= 0 || when === null) return null
+  return clamp((when - (end - length)) / length, 0, 1)
+}
+
+// Two reset times belong to the same window: within 2% of its length, at least
+// a minute (sources move a reset by seconds between reads).
+function paceSameWindow(a, b, windowMs) {
+  var left = number(a)
+  var right = number(b)
+  if (left === null || right === null) return false
+  return Math.abs(left - right) <= Math.max(60000, (number(windowMs) || 0) * 0.02)
+}
+
+// The time a window's figures describe: its own reading time (or the
+// provider's), never later than now. A reading from before the window began
+// can't be this window's (Grok's CLI snapshot next to its Bot reading), so
+// `now` is used instead.
+function paceReadingTime(readAt, now, resetsAt, windowMs) {
+  var current = number(now)
+  if (current === null) current = Date.now()
+  var at = number(readAt)
+  if (at === null || at <= 0) return current
+  var when = Math.min(at, current)
+  var end = number(resetsAt)
+  var length = number(windowMs)
+  if (end !== null && length !== null && when < end - length) return current
+  return when
+}
+
+// pace % for `used` % at `elapsed` (0…1), capped at 9999.
+function pacePercent(used, elapsed) {
+  var value = number(used)
+  var share = number(elapsed)
+  var minElapsed = Math.max(PACE_MIN_ELAPSED, share || 0)
+  return Math.min(9999, Math.max(0, value === null ? 0 : value) / minElapsed)
+}
+
+// The already-normalized `options.pace` (null in static mode).
+function paceOf(options) {
+  var pace = options && typeof options === "object" ? options.pace : null
+  return pace && typeof pace === "object" ? pace : null
+}
+
+// The panel's `options.pace` from its settings and the cached locks; null in
+// static mode. The rule's fields may sit at the top level or under `rule`.
+function paceNormalize(value, nowMs) {
+  var source = value && typeof value === "object" ? value : null
+  if (!source) return null
+  var ruleSource = source.rule && typeof source.rule === "object" ? source.rule : source
+  var at = number(source.now)
+  if (at === null || at <= 0) at = number(nowMs)
+  if (at === null || at <= 0) at = Date.now()
+  return { rule: paceRule(ruleSource), now: Math.round(at), locks: normalizePaceLocks(source.locks, at) }
+}
+
+// Locks are an array; `{ entries: [] }` (an older document) is accepted too.
+function paceEntries(value) {
+  if (Array.isArray(value)) return value
+  if (value && typeof value === "object" && Array.isArray(value.entries)) return value.entries
+  return []
+}
+
+// Sanitized locks: known agents, display-safe keys, finite figures in range,
+// windows that have reset or lie further out than the longest possible window
+// (400 days) dropped, at most 96 (the latest resets kept).
+function normalizePaceLocks(value, nowMs) {
+  var now = number(nowMs)
+  if (now === null) now = Date.now()
+  var list = paceEntries(value)
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i]
+    if (!entry || typeof entry !== "object") continue
+    var provider = plain(entry.provider, 24)
+    var key = plain(entry.key, 80)
+    var resetsAt = number(entry.resetsAt)
+    var used = number(entry.percent)
+    var elapsed = number(entry.elapsed)
+    if (PROVIDER_ORDER.indexOf(provider) < 0 || key === "") continue
+    if (resetsAt === null || !(resetsAt > now)) continue
+    if (resetsAt > now + PACE_MAX_WINDOW_MS) continue
+    if (used === null || elapsed === null) continue
+    out.push({
+      provider: provider,
+      key: key,
+      resetsAt: Math.round(resetsAt),
+      percent: clamp(used, 0, 9999),
+      elapsed: clamp(elapsed, 0, 1)
+    })
+  }
+  out.sort(function(a, b) { return a.resetsAt - b.resetsAt })
+  return out.length > PACE_MAX_LOCKS ? out.slice(out.length - PACE_MAX_LOCKS) : out
+}
+
+// The lock for this window: same agent and key, reset time within
+// `paceSameWindow` of it.
+function paceFind(locks, providerId, key, resetsAt, windowMs) {
+  var list = paceEntries(locks)
+  var provider = plain(providerId, 24)
+  var name = plain(key, 80)
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i]
+    if (!entry || typeof entry !== "object") continue
+    if (plain(entry.provider, 24) !== provider || plain(entry.key, 80) !== name) continue
+    if (!paceSameWindow(entry.resetsAt, resetsAt, windowMs)) continue
+    return entry
+  }
+  return null
+}
+
+// One window's pace state. `capped`: the percent is of a hard limit, so 100%
+// means out (false for OpenRouter's month against its average).
+function paceEvaluate(opts) {
+  var source = opts && typeof opts === "object" ? opts : {}
+  var pace = source.pace && typeof source.pace === "object" ? source.pace : null
+  var normal = { state: "normal", pace: null, locked: false }
+  if (!pace) return normal
+  var rule = pace.rule ? paceRule(pace.rule) : paceRule()
+  var now = number(pace.now)
+  if (now === null) now = Date.now()
+  var percentValue = number(source.percent)
+  if (percentValue === null) percentValue = 0
+  var resetsAt = number(source.resetsAt) || 0
+  var windowMs = number(source.windowMs) || 0
+  var readAt = number(source.readAt) || 0
+  var capped = source.capped !== false
+  if (source.limited === true || (capped && percentValue >= 100)) {
+    return { state: "critical", pace: null, locked: false }
+  }
+  var at = paceReadingTime(readAt, now, resetsAt, windowMs)
+  var elapsed = paceElapsed(resetsAt, windowMs, at)
+  if (!(now < resetsAt) || elapsed === null) return normal
+  var used = percentValue
+  var locked = false
+  if (elapsed >= 1 - rule.lockTime / 100) {
+    var lock = paceFind(pace.locks, source.providerId, source.key, resetsAt, windowMs)
+    if (lock) {
+      var lockPercent = number(lock.percent)
+      var lockElapsed = number(lock.elapsed)
+      if (lockPercent !== null && lockElapsed !== null) {
+        used = lockPercent
+        elapsed = lockElapsed
+        locked = true
+      }
+    }
+  }
+  if (used < rule.ignoreUsage) return normal
+  var value = pacePercent(used, elapsed)
+  var state = value >= rule.critical ? "critical" : (value >= rule.warn ? "warning" : "normal")
+  return { state: state, pace: value, locked: locked }
+}
+
+// Record the newest readings: before a window's lock point each reading
+// replaces the last; from the lock point on, the first one recorded stays (a
+// window first seen inside its lock period locks at that reading). Stale
+// readings are not recorded; windows that have reset are dropped. Runs after
+// every merge, even in static mode, so switching modes mid-window works.
+function updatePaceLocks(locks, providers, history, options) {
+  var source = options && typeof options === "object" ? options : {}
+  var pace = source.pace && typeof source.pace === "object" ? source.pace : null
+  var rule = pace && pace.rule ? paceRule(pace.rule) : paceRule()
+  var now = pace ? number(pace.now) : null
+  if (now === null) now = Date.now()
+  // Every collected key row can lock, not only the ones the panel lists.
+  var display = { averageMonths: source.averageMonths, keyRows: MAX_KEY_ROWS }
+  var next = normalizePaceLocks(locks, now)
+  var lockStart = 1 - rule.lockTime / 100
+
+  function record(provider, key, used, resetsAt, windowMs, at) {
+    var end = number(resetsAt)
+    var length = number(windowMs)
+    if (end === null || !(now < end)) return
+    var elapsed = paceElapsed(end, length, at)
+    if (elapsed === null) return
+    var name = plain(key, 80)
+    if (name === "") return
+    var entry = {
+      provider: provider.id,
+      key: name,
+      resetsAt: Math.round(end),
+      percent: clamp(number(used) === null ? 0 : number(used), 0, 9999),
+      elapsed: elapsed
+    }
+    for (var i = 0; i < next.length; i++) {
+      var existing = next[i]
+      if (existing.provider !== entry.provider || existing.key !== entry.key) continue
+      if (!paceSameWindow(existing.resetsAt, entry.resetsAt, length)) continue
+      if (elapsed < lockStart) next[i] = entry
+      return
+    }
+    next.push(entry)
+  }
+
+  for (var i = 0; i < (providers || []).length; i++) {
+    var provider = providers[i]
+    if (!provider || provider.available !== true) continue
+    var readAt = validReadAt(provider.readAt)
+    var windows = windowsFor(provider, history, 70, 90, display)
+    for (var j = 0; j < windows.length; j++) {
+      var window = windows[j]
+      if (window.mode !== "meter" || window.stale) continue
+      record(provider, window.key, window.percent, window.resetsAt, window.windowMs,
+        paceReadingTime(window.readAt, now, window.resetsAt, window.windowMs))
+    }
+    for (var k = 0; k < (provider.budgets || []).length; k++) {
+      var budget = provider.budgets[k]
+      var resetsAt = number(budget.resetsAt) || 0
+      var windowMs = validWindowMs(budget.windowMs)
+      record(provider, budgetLockKey(budget), budget.percent, resetsAt, windowMs,
+        paceReadingTime(readAt, now, resetsAt, windowMs))
+    }
+  }
+  return normalizePaceLocks(next, now)
+}
+
+// "pace 140%", "pace 140% (held)" while a lock holds; "" without a pace or for
+// a stale reading.
+function paceText(window) {
+  if (!window || window.stale === true) return ""
+  var value = number(window.pace)
+  if (value === null) return ""
+  var label = "pace " + percentText(Math.round(value), 9999)
+  return window.paceLocked === true ? label + " (held)" : label
+}
+
 // ------------------------------------------------------------- provider model
 
 function emptyActivity() {
@@ -199,14 +545,24 @@ function normalizeLimit(value) {
     stale: value.stale === true,
     // A value row (OpenRouter credits, an unlimited key): a dollar figure, no meter.
     amount: number(value.amount) !== null ? Math.max(0, number(value.amount)) : null,
-    limited: value.limited === true
+    limited: value.limited === true,
+    // Dynamic thresholds: the window's length (0 unknown) and its own reading
+    // time (0 = the provider's).
+    windowMs: validWindowMs(value.windowMs),
+    readAt: validReadAt(value.readAt)
   }
 }
 
 function normalizeBaseline(value) {
   if (!value || typeof value !== "object") return null
   var month = String(value.month || "")
-  if (!/^\d{4}-\d{2}$/.test(month)) return null
+  var parts = /^(\d{4})-(\d{2})$/.exec(month)
+  if (!parts) return null
+  var year = Number(parts[1])
+  var monthOfYear = Number(parts[2])
+  // A real calendar month: "2026-00", "2026-13" and a year before the epoch
+  // are not baselines, they are junk from a hand-edited cache.
+  if (!(year >= 1970) || monthOfYear < 1 || monthOfYear > 12) return null
   var months = clampInt(value.months, 1, MAX_AVERAGE_MONTHS, 0)
   if (months < 1 || Number(value.months) !== months) return null
   var average = number(value.average)
@@ -250,7 +606,9 @@ function normalizeBudget(value) {
     limit: limit,
     spent: spent,
     percent: clamp(spent / limit * 100, 0, 100),
-    resetsAt: dateMs(value.resetsAt)
+    resetsAt: dateMs(value.resetsAt),
+    // Dynamic thresholds: the budget's period; Console budgets are monthly.
+    windowMs: validWindowMs(value.windowMs)
   }
 }
 
@@ -285,7 +643,10 @@ function normalizeProvider(value) {
     limits: limits,
     activity: normalizeActivity(value.activity),
     money: normalizeMoney(value.money),
-    budgets: budgets
+    budgets: budgets,
+    // When the provider's numbers were read (0 = unknown); a window's own
+    // `readAt` wins over it for pace.
+    readAt: validReadAt(value.readAt)
   }
 }
 
@@ -300,9 +661,10 @@ function parseResult(raw) {
   if (doc.ok === false) return { ok: false, error: plain(doc.error, 240) || "collector failed" }
   var list = Array.isArray(doc.providers) ? doc.providers : []
   var providers = []
-  for (var i = 0; i < list.length; i++) {
+  for (var i = 0; i < list.length && providers.length < MAX_PROVIDERS; i++) {
     var provider = normalizeProvider(list[i])
-    if (provider) providers.push(provider)
+    // One entry per agent: a repeated id after the first is a duplicate.
+    if (provider && !providerById(providers, provider.id)) providers.push(provider)
   }
   return { ok: true, fetchedAt: dateMs(doc.fetchedAt), providers: providers }
 }
@@ -404,7 +766,8 @@ function mergeProviders(oldList, newList) {
           limits: old.limits,
           activity: activity,
           money: old.money,
-          budgets: old.budgets
+          budgets: old.budgets,
+          readAt: number(old.readAt) || 0
         })
         continue
       }
@@ -415,7 +778,8 @@ function mergeProviders(oldList, newList) {
           staleLimits.push({
             key: l.key, label: l.label, short: l.short, detail: l.detail,
             percent: l.percent, resetsAt: l.resetsAt, stale: true,
-            amount: l.amount, limited: l.limited === true
+            amount: l.amount, limited: l.limited === true,
+            windowMs: l.windowMs, readAt: l.readAt
           })
         }
         out.push({
@@ -431,7 +795,8 @@ function mergeProviders(oldList, newList) {
           limits: staleLimits,
           activity: next.activity,
           money: next.money,
-          budgets: next.budgets
+          budgets: next.budgets,
+          readAt: number(old.readAt) || 0
         })
         continue
       }
@@ -661,16 +1026,28 @@ function periodPhrase(interval) {
 // "All keys · this month": a meter of this month's spend against the N-month
 // average when there is one (the percent stays honest above 100; over the
 // average is yellow), else dollars.
-function accountWindow(money, history, warnPercent, criticalPercent, options) {
+function accountWindow(money, history, warnPercent, criticalPercent, options, provider) {
   var spend = Math.max(0, number(money.spend) || 0)
   var base = accountBaseline(money, history, options)
+  var windowMs = paceIntervalMs(money.resetInterval, money.resetsAt) || 0
+  var readAt = provider ? validReadAt(provider.readAt) : 0
   var percentValue = 0
   var over = false
   var color = "normal"
+  var paced = null
   if (base) {
     percentValue = Math.min(9999, spend / base.average * 100)
     over = spend > base.average
-    color = over ? "yellow" : stateOf(percentValue, warnPercent, criticalPercent)
+    var pace = paceOf(options)
+    if (pace) {
+      // The month projected against its average: not a hard cap, so no 100% rule.
+      paced = paceEvaluate({
+        providerId: "openrouter", key: "cycle", percent: percentValue,
+        resetsAt: money.resetsAt, windowMs: windowMs, limited: false, capped: false,
+        readAt: readAt, pace: pace
+      })
+    }
+    color = over ? "yellow" : (paced ? paced.state : stateOf(percentValue, warnPercent, criticalPercent))
   }
   return {
     key: "cycle",
@@ -696,7 +1073,11 @@ function accountWindow(money, history, warnPercent, criticalPercent, options) {
     baselineText: base ? base.text : "",
     overNote: !base || base.months <= 1 ? "over last month" : "over the " + base.months + "-month average",
     valueSuffix: "",
-    percentCap: base ? 9999 : 100
+    percentCap: base ? 9999 : 100,
+    windowMs: windowMs,
+    readAt: readAt,
+    pace: paced ? paced.pace : null,
+    paceLocked: paced ? paced.locked : false
   }
 }
 
@@ -704,7 +1085,7 @@ function accountWindow(money, history, warnPercent, criticalPercent, options) {
 function openrouterWindow(provider, history, warnPercent, criticalPercent, options) {
   if (!provider || !provider.money) return null
   var money = provider.money
-  if (money.scope === "account") return accountWindow(money, history, warnPercent, criticalPercent, options)
+  if (money.scope === "account") return accountWindow(money, history, warnPercent, criticalPercent, options, provider)
   var h = normalizeHistory(history)
   var previous = h.scope === "key" ? h.previous : null
   var limited = money.limit !== null && money.limit > 0
@@ -712,9 +1093,22 @@ function openrouterWindow(provider, history, warnPercent, criticalPercent, optio
   var effectiveLimit = limited ? money.limit : (previous && previous.spend > 0 ? previous.spend : null)
   var usedPercent = effectiveLimit && effectiveLimit > 0 ? clamp(money.spend / effectiveLimit * 100, 0, 100) : 0
   var meterVisible = limited ? money.spend > 0 : !!(previous && previous.spend > 0 && money.spend <= previous.spend)
+  var windowMs = paceIntervalMs(money.resetInterval, money.resetsAt) || 0
+  var readAt = validReadAt(provider.readAt)
   var color = "normal"
+  var paced = null
   if (limited || meterVisible) {
-    if (usedPercent >= criticalPercent) color = "critical"
+    var pace = paceOf(options)
+    if (pace) {
+      // A key limit is a hard cap; the previous cycle is only a comparison, so
+      // an unlimited key may pass 100% of it.
+      paced = paceEvaluate({
+        providerId: "openrouter", key: "cycle", percent: usedPercent,
+        resetsAt: money.resetsAt, windowMs: windowMs, limited: false, capped: limited,
+        readAt: readAt, pace: pace
+      })
+      color = paced.state
+    } else if (usedPercent >= criticalPercent) color = "critical"
     else if (usedPercent >= warnPercent) color = "warning"
   }
   if (over) color = "yellow"
@@ -742,11 +1136,18 @@ function openrouterWindow(provider, history, warnPercent, criticalPercent, optio
     baselineText: "",
     overNote: "over the previous cycle",
     valueSuffix: "",
-    percentCap: 100
+    percentCap: 100,
+    windowMs: windowMs,
+    readAt: readAt,
+    pace: paced ? paced.pace : null,
+    paceLocked: paced ? paced.locked : false
   }
 }
 
-function limitWindow(limit, warnPercent, criticalPercent) {
+function limitWindow(limit, provider, warnPercent, criticalPercent, options) {
+  var readAt = validReadAt(limit.readAt)
+  if (readAt <= 0 && provider) readAt = validReadAt(provider.readAt)
+  var windowMs = validWindowMs(limit.windowMs)
   if (limit.amount !== null && limit.amount !== undefined) {
     // A value row: a dollar figure, no meter, no percent, never coloured.
     return {
@@ -755,10 +1156,23 @@ function limitWindow(limit, warnPercent, criticalPercent) {
       state: "normal", color: "normal", mode: "dollars", meterVisible: false,
       spend: limit.amount, limit: null, effectiveLimit: null, over: false, previous: null, credits: null,
       resetInterval: "", baselineText: "", overNote: "",
-      valueSuffix: limit.key === "credits" ? "left" : "this month", percentCap: 100
+      valueSuffix: limit.key === "credits" ? "left" : "this month", percentCap: 100,
+      windowMs: windowMs, readAt: readAt, pace: null, paceLocked: false
     }
   }
-  var state = limit.limited === true ? "critical" : stateOf(limit.percent, warnPercent, criticalPercent)
+  var pace = paceOf(options)
+  var paced = null
+  var state
+  if (pace) {
+    paced = paceEvaluate({
+      providerId: provider ? provider.id : "", key: limit.key, percent: limit.percent,
+      resetsAt: limit.resetsAt, windowMs: windowMs, limited: limit.limited === true,
+      capped: true, readAt: readAt, pace: pace
+    })
+    state = paced.state
+  } else {
+    state = limit.limited === true ? "critical" : stateOf(limit.percent, warnPercent, criticalPercent)
+  }
   return {
     key: limit.key,
     label: limit.label,
@@ -783,7 +1197,11 @@ function limitWindow(limit, warnPercent, criticalPercent) {
     baselineText: "",
     overNote: "",
     valueSuffix: "",
-    percentCap: 100
+    percentCap: 100,
+    windowMs: windowMs,
+    readAt: readAt,
+    pace: paced ? paced.pace : null,
+    paceLocked: paced ? paced.locked : false
   }
 }
 
@@ -803,13 +1221,13 @@ function windowsFor(provider, history, warnPercent, criticalPercent, options) {
         if (keysLeft <= 0) continue
         keysLeft -= 1
       }
-      windows.push(limitWindow(row, warnPercent, criticalPercent))
+      windows.push(limitWindow(row, provider, warnPercent, criticalPercent, options))
     }
     return windows
   }
   var out = []
   for (var i = 0; i < (provider.limits || []).length; i++) {
-    out.push(limitWindow(provider.limits[i], warnPercent, criticalPercent))
+    out.push(limitWindow(provider.limits[i], provider, warnPercent, criticalPercent, options))
   }
   return out
 }
@@ -859,23 +1277,90 @@ var COLOR_RANK = { normal: 0, yellow: 1, warning: 2, critical: 3 }
 
 function providerColor(provider, history, warnPercent, criticalPercent, options) {
   var windows = windowsFor(provider, history, warnPercent, criticalPercent, options)
-  if (isAccountWide(provider)) {
-    // The most severe colour among the live windows, so a month at 120% of its
-    // average (yellow) never masks a key at 95% of its limit.
-    var best = "normal"
-    for (var i = 0; i < windows.length; i++) {
-      if (windows[i].stale) continue
-      var color = windows[i].limited ? "critical" : windows[i].color
-      if ((COLOR_RANK[color] || 0) > (COLOR_RANK[best] || 0)) best = color
-    }
-    return best
+  var live = []
+  for (var i = 0; i < windows.length; i++) {
+    if (windows[i].limited) return "critical"
+    if (!windows[i].stale) live.push(windows[i])
   }
-  var top = highest(windows)
-  return top ? top.color : "normal"
+  // The most severe colour among the live windows, so a month at 120% of its
+  // average (yellow) never masks a key at 95% of its limit, and a nearly full
+  // but slow window never masks a fast one. A stale reading can't outrank a
+  // live one; when every window is stale, all of them are considered.
+  var pool = live.length > 0 ? live : windows
+  var best = "normal"
+  for (var j = 0; j < pool.length; j++) {
+    var color = pool[j].color
+    if ((COLOR_RANK[color] || 0) > (COLOR_RANK[best] || 0)) best = color
+  }
+  return best
 }
 
 function isAlarming(provider, history, warnPercent, criticalPercent, options) {
   return providerColor(provider, history, warnPercent, criticalPercent, options) === "critical"
+}
+
+// A budget row's key among the pace locks (this port's budget display name).
+function budgetLockKey(budget) {
+  return "budget-" + plain(budget && budget.id, 60)
+}
+
+// An OpenCode Console budget row: paced over its period when it has one (a
+// full budget is critical either way), else normal.
+function budgetState(budget, provider, warnPercent, criticalPercent, options) {
+  if (!budget) return "normal"
+  var pace = paceOf(options)
+  if (!pace) return stateOf(budget.percent, warnPercent, criticalPercent)
+  return paceEvaluate({
+    providerId: provider ? provider.id : "opencode",
+    key: budgetLockKey(budget),
+    percent: budget.percent,
+    resetsAt: budget.resetsAt,
+    windowMs: validWindowMs(budget.windowMs),
+    limited: false,
+    capped: true,
+    readAt: provider ? validReadAt(provider.readAt) : 0,
+    pace: pace
+  }).state
+}
+
+// The largest meter-mode percent across providers, or null when none.
+function highestMeterPercent(providers, history, warnPercent, criticalPercent, options) {
+  var top = null
+  for (var i = 0; i < (providers || []).length; i++) {
+    var windows = windowsFor(providers[i], history, warnPercent, criticalPercent, options)
+    for (var j = 0; j < windows.length; j++) {
+      if (windows[j].mode !== "meter") continue
+      var value = number(windows[j].percent) || 0
+      if (top === null || value > top) top = value
+    }
+  }
+  return top
+}
+
+// The panel hero's color. Static: the threshold state of the largest meter
+// percent. Dynamic: that same window's own pace state (the worst one when
+// several share the top percent), so the figure and its color agree.
+function heroState(providers, history, warnPercent, criticalPercent, options) {
+  var pace = paceOf(options)
+  if (!pace) {
+    var top = highestMeterPercent(providers, history, warnPercent, criticalPercent, options)
+    return top === null ? "normal" : stateOf(top, warnPercent, criticalPercent)
+  }
+  var best = null
+  var bestRank = -1
+  for (var i = 0; i < (providers || []).length; i++) {
+    var windows = windowsFor(providers[i], history, warnPercent, criticalPercent, options)
+    for (var j = 0; j < windows.length; j++) {
+      var window = windows[j]
+      if (window.mode !== "meter") continue
+      var value = number(window.percent) || 0
+      var rank = COLOR_RANK[window.state] || 0
+      if (best !== null && (value < best.percent || (value === best.percent && rank <= bestRank))) continue
+      best = window
+      bestRank = rank
+    }
+  }
+  return best ? best.state : "normal"
 }
 
 // --------------------------------------------------------------- bar text
@@ -945,6 +1430,8 @@ function providerTooltip(provider, history, nowMs, warnPercent, criticalPercent,
     var reset = resetText(window.resetsAt, nowMs)
     if (reset !== "") line += " · " + reset
     if (window.stale) line += " · stale"
+    var pace = paceText(window)
+    if (pace !== "") line += " · " + pace
     lines.push(line)
   }
   if (provider.error !== "") lines.push(provider.error)
@@ -976,7 +1463,9 @@ function windowValueText(window) {
 }
 
 // "$49.93 of $61.20 avg (Sep–Oct) · Resets in 11d 7h · over the 2-month average"
-function windowCaption(window, nowMs) {
+// (dynamic thresholds add "pace 140%", "pace 140% (held)"; `options` is taken
+// for a uniform display signature and the pace text comes from the window).
+function windowCaption(window, nowMs, options) {
   if (!window) return ""
   var parts = []
   if (window.mode === "meter" && window.effectiveLimit) {
@@ -986,6 +1475,8 @@ function windowCaption(window, nowMs) {
   var reset = resetText(window.resetsAt, nowMs)
   if (reset !== "") parts.push(reset)
   if (window.stale) parts.push("stale reading")
+  var pace = paceText(window)
+  if (pace !== "") parts.push(pace)
   if (window.over) parts.push(window.overNote || "over the previous cycle")
   return parts.join(" · ")
 }
@@ -1037,7 +1528,42 @@ function activityText(provider) {
 
 // --------------------------------------------------------------- cache
 
+// The cache's own copy of a limit: the source's figures plus the window's
+// length and reading time; derived `pace`/`paceLocked` are never written.
+function slimLimit(limit) {
+  var source = limit && typeof limit === "object" ? limit : {}
+  return {
+    key: plain(source.key, 24),
+    label: plain(source.label, 40),
+    short: plain(source.short, 12),
+    detail: plain(source.detail, 80),
+    percent: percent(source.percent),
+    resetsAt: dateMs(source.resetsAt),
+    stale: source.stale === true,
+    amount: number(source.amount) !== null ? Math.max(0, number(source.amount)) : null,
+    limited: source.limited === true,
+    windowMs: validWindowMs(source.windowMs),
+    readAt: validReadAt(source.readAt)
+  }
+}
+
+function slimBudget(budget) {
+  var source = budget && typeof budget === "object" ? budget : {}
+  return {
+    id: plain(source.id, 60) || "budget",
+    limit: Math.max(0, number(source.limit) || 0),
+    spent: Math.max(0, number(source.spent) || 0),
+    percent: percent(source.percent),
+    resetsAt: dateMs(source.resetsAt),
+    windowMs: validWindowMs(source.windowMs)
+  }
+}
+
 function slimProvider(provider) {
+  var limits = []
+  var budgets = []
+  for (var i = 0; i < (provider.limits || []).length; i++) limits.push(slimLimit(provider.limits[i]))
+  for (var j = 0; j < (provider.budgets || []).length; j++) budgets.push(slimBudget(provider.budgets[j]))
   return {
     id: provider.id,
     name: provider.name,
@@ -1048,14 +1574,15 @@ function slimProvider(provider) {
     error: provider.error,
     source: provider.source,
     keySource: provider.keySource || "",
-    limits: provider.limits,
+    limits: limits,
     activity: provider.activity,
     money: provider.money,
-    budgets: provider.budgets
+    budgets: budgets,
+    readAt: validReadAt(provider.readAt)
   }
 }
 
-function serializeCache(providers, history, fetchedAt, attemptedAt, failures, error) {
+function serializeCache(providers, history, fetchedAt, attemptedAt, failures, error, paceLocks) {
   return JSON.stringify({
     version: CACHE_VERSION,
     fetchedAt: number(fetchedAt) || 0,
@@ -1063,7 +1590,8 @@ function serializeCache(providers, history, fetchedAt, attemptedAt, failures, er
     failures: Math.max(0, Math.round(number(failures) || 0)),
     error: plain(error, 240),
     data: { providers: (providers || []).map(slimProvider) },
-    history: normalizeHistory(history)
+    history: normalizeHistory(history),
+    paceLocks: normalizePaceLocks(paceLocks, number(attemptedAt) || 0)
   }) + "\n"
 }
 
@@ -1077,9 +1605,9 @@ function parseCache(raw, nowMs) {
   if (attemptedAt > now + 300000) attemptedAt = 0
   var providers = []
   var list = doc.data && Array.isArray(doc.data.providers) ? doc.data.providers : []
-  for (var i = 0; i < list.length; i++) {
+  for (var i = 0; i < list.length && providers.length < MAX_PROVIDERS; i++) {
     var provider = normalizeProvider(list[i])
-    if (provider) providers.push(provider)
+    if (provider && !providerById(providers, provider.id)) providers.push(provider)
   }
   return {
     fetchedAt: fetchedAt,
@@ -1087,7 +1615,9 @@ function parseCache(raw, nowMs) {
     failures: Math.max(0, Math.round(number(doc.failures) || 0)),
     error: plain(doc.error, 240),
     providers: providers,
-    history: normalizeHistory(doc.history)
+    history: normalizeHistory(doc.history),
+    // Caches written before 1.4 have none; their windows simply have no pace.
+    paceLocks: normalizePaceLocks(doc.paceLocks, now)
   }
 }
 

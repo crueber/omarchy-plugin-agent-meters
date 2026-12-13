@@ -34,6 +34,14 @@ Panel {
   readonly property int refreshIntervalSec: Model.clampInt(setting("refreshIntervalSec", 300), 60, 3600, 300)
   readonly property int warnPercent: Model.clampInt(setting("warnPercent", 70), 0, 100, 70)
   readonly property int criticalPercent: Model.clampInt(setting("criticalPercent", 90), 0, 100, 90)
+  // Dynamic thresholds (1.4, on by default): every window is colored by its
+  // pace, or none is.
+  // The ranges are the setting ranges from the manifest; Model clamps again.
+  readonly property bool dynamicThresholds: setting("dynamicThresholds", true) === true
+  readonly property int paceWarnPercent: Model.clampInt(setting("paceWarnPercent", 100), 50, 400, 100)
+  readonly property int paceCriticalPercent: Model.clampInt(setting("paceCriticalPercent", 150), 50, 400, 150)
+  readonly property int paceIgnoreUsagePercent: Model.clampInt(setting("paceIgnoreUsagePercent", 15), 0, 60, 15)
+  readonly property int paceLockTimePercent: Model.clampInt(setting("paceLockTimePercent", 15), 0, 50, 15)
   readonly property string warningColor: String(setting("warningColor", "#f67400"))
   readonly property string criticalColor: String(setting("criticalColor", ""))
   readonly property string compareColor: "#d9b45b"
@@ -51,7 +59,24 @@ Panel {
   // and the months the usage meter averages (0 = no meter, no analytics).
   readonly property int openrouterKeyRows: Model.clampInt(setting("openrouterKeyRows", 3), 0, 12, 3)
   readonly property int openrouterAverageMonths: Model.clampInt(setting("openrouterAverageMonths", 2), 0, 12, 2)
-  readonly property var orOptions: ({ keyRows: openrouterKeyRows, averageMonths: openrouterAverageMonths })
+  // The pace rule is always built (locks are recorded in both modes); only the
+  // display options carry it, and only in dynamic mode.
+  readonly property var paceRuleValues: ({
+    warn: paceWarnPercent,
+    critical: paceCriticalPercent,
+    ignoreUsage: paceIgnoreUsagePercent,
+    lockTime: paceLockTimePercent
+  })
+  // The pace display options, normalized by Model (clamped rule, sanitized
+  // locks); null in static mode, where warn/critical apply exactly as before.
+  readonly property var paceOptions: dynamicThresholds
+    ? Model.paceNormalize({ rule: paceRuleValues, now: nowMs, locks: paceLocks }, nowMs)
+    : null
+  readonly property var orOptions: ({
+    keyRows: openrouterKeyRows,
+    averageMonths: openrouterAverageMonths,
+    pace: paceOptions
+  })
   property var visibility: ({
     claude: setting("showClaude", true) !== false,
     grok: setting("showGrok", true) !== false,
@@ -69,13 +94,34 @@ Panel {
   // never a setting, so it cannot reach shell.json or the cache. Everything
   // key-related lives on the panel's own settings view, not in the agent list.
   property bool settingsOpen: false
+  // Which settings page is showing: 0 General, 1 Agents, 2 Thresholds,
+  // 3 Advanced, 4 About. Reset to General whenever the view opens or closes.
+  property int settingsTab: 0
+  readonly property var settingsTabNames: ["General", "Agents", "Thresholds", "Advanced", "About"]
+
+  // Select a settings page and bring its first row into view. Tab/Backtab
+  // cycle the pages while the panel has the keyboard.
+  function selectTab(index) {
+    root.settingsTab = Math.max(0, Math.min(root.settingsTabNames.length - 1, Number(index) || 0))
+    if (panelFlick) panelFlick.contentY = 0
+  }
   property bool keyEditing: false
   property string keyDraft: ""
   property string keyMessage: ""
   property bool keyRevealed: false
   property string keyPhase: ""   // "", "storing", "removing", "reading"
   readonly property bool keyBusy: keyPhase !== ""
-  onSettingsOpenChanged: if (!settingsOpen) cancelKeyEdit()
+  // The settings text field with keyboard focus, if any. While one is focused
+  // the panel's key catcher stays out of the way (Space, Return and j/k/h/l
+  // are ordinary typing there); the field releases focus on Enter or Esc.
+  property Item settingsFocusItem: null
+  onSettingsOpenChanged: {
+    root.selectTab(0)
+    if (!settingsOpen) root.cancelKeyEdit()
+  }
+  // The management key is transient: leaving the Advanced tab clears the
+  // draft and the reveal state, so it cannot reappear on returning.
+  onSettingsTabChanged: if (root.settingsTab !== 3) root.cancelKeyEdit()
   // The field takes keyboard focus while the editor is open; give it back to
   // the panel when the editor closes, or Esc and the close key stop working.
   onKeyEditingChanged: if (!keyEditing && opened) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -98,9 +144,14 @@ Panel {
 
   property var providers: []
   property var history: Model.emptyHistory()
+  // Pre-lock readings per window, so the last stretch of a window keeps the
+  // color it had just before. Persisted in the usage cache as `paceLocks`.
+  property var paceLocks: []
   property string errorText: ""
   property string lastErrorMessage: ""
   property string stderrText: ""
+  // "Cleared" after the Advanced page's cache action.
+  property string cacheMessage: ""
   property bool gotOutput: false
   property double lastFetchMs: 0
   property double lastAttemptMs: 0
@@ -186,6 +237,57 @@ Panel {
       ? "All agents are hidden from the bar\nOpen Agent Meters to show one"
       : "No AI agents found")
 
+  // The Thresholds page's three sample meters. Dynamic mode samples windows
+  // halfway through their time, so each sample's pace is twice its used share.
+  readonly property var previewSamples: {
+    var out = []
+    if (!dynamicThresholds) {
+      var levels = [50, warnPercent, criticalPercent]
+      for (var i = 0; i < levels.length; i++) {
+        var level = levels[i]
+        out.push({
+          percent: level,
+          state: Model.stateOf(level, warnPercent, criticalPercent),
+          value: Model.percentText(level),
+          paceText: ""
+        })
+      }
+      return out
+    }
+    var rule = paceRuleValues
+    var week = 7 * 24 * 3600000
+    var now = nowMs
+    var resetsAt = now + Math.round(week / 2)
+    var paceOpts = Model.paceNormalize({ rule: rule, now: now, locks: [] }, now)
+    var shares = [
+      Math.max(rule.ignoreUsage, 25),
+      Math.min(99, Math.round(rule.warn / 2)),
+      Math.min(99, Math.round(rule.critical / 2))
+    ]
+    for (var j = 0; j < shares.length; j++) {
+      var used = shares[j]
+      var result = Model.paceEvaluate({
+        providerId: "claude",
+        key: "preview",
+        percent: used,
+        resetsAt: resetsAt,
+        windowMs: week,
+        limited: false,
+        capped: true,
+        readAt: now,
+        pace: paceOpts
+      })
+      var paceValue = result && result.pace !== null && result.pace !== undefined ? result.pace : null
+      out.push({
+        percent: used,
+        state: result ? result.state : "normal",
+        value: Model.percentText(used),
+        paceText: paceValue === null ? "" : "pace " + Model.percentText(Math.round(paceValue), 9999)
+      })
+    }
+    return out
+  }
+
   function stateColor(name) {
     if (name === "critical") return criticalColor !== "" ? criticalColor : urgent
     if (name === "warning") return warningColor !== "" ? warningColor : foreground
@@ -215,15 +317,40 @@ Panel {
     orderProc.running = true
   }
 
-  function saveSetting(name, value) {
+  // Change one setting in the panel immediately, without writing shell.json.
+  // A slider drag uses this on every tick and persists once it settles.
+  function saveSettingLocal(name, value) {
     var next = {}
     for (var key in settings) if (key !== "id") next[key] = settings[key]
     next[name] = value
     root.settings = next
+  }
+
+  // Write the current value of one setting to shell.json. Numbers and booleans
+  // are written as JSON so shell.json keeps their type; strings (paths, colors,
+  // bar style) are plain values.
+  function persistSetting(name) {
+    var value = settings ? settings[name] : undefined
+    if (value === undefined || value === null) return
+    var structured = typeof value === "number" || typeof value === "boolean"
     orderProc.command = ["/bin/sh", "-lc",
       "omarchy bar set " + Model.shellQuote(root.moduleName) + " " + Model.shellQuote(name)
-      + " " + Model.shellQuote(String(value)) + " --json"]
+      + " " + Model.shellQuote(String(value)) + (structured ? " --json" : "")]
     orderProc.running = true
+  }
+
+  function saveSetting(name, value) {
+    root.saveSettingLocal(name, value)
+    root.persistSetting(name)
+  }
+
+  // Hex color fields: empty means the theme; anything that is not a CSS hex
+  // color is refused instead of becoming an invalid QML color.
+  function saveColor(name, value) {
+    var next = String(value || "").trim()
+    if (next !== "" && !/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(next)) return false
+    if (next !== String(setting(name, ""))) root.saveSetting(name, next)
+    return true
   }
 
   function saveProviderOrder(order) {
@@ -348,12 +475,23 @@ Panel {
     return Model.mergeProviders(oldList, newList)
   }
 
+  // Remember the reading just before each window's lock point. This runs after
+  // every merge even in static mode, so switching modes mid-window still has
+  // the readings it needs; expired windows drop out here too.
+  function syncPaceLocks() {
+    var now = Date.now()
+    root.paceLocks = Model.updatePaceLocks(root.paceLocks, root.providers, root.history, {
+      pace: Model.paceNormalize({ rule: root.paceRuleValues, now: now }, now)
+    })
+  }
+
   function loadCache(raw) {
     var cached = Model.parseCache(raw, Date.now())
     if (!cached) return
     root.lastFetchMs = Math.max(root.lastFetchMs, cached.fetchedAt)
     root.lastAttemptMs = Math.max(root.lastAttemptMs, cached.attemptedAt)
     root.fetchFailures = Math.max(root.fetchFailures, cached.failures)
+    root.paceLocks = cached.paceLocks || []
     Model.pollSeed(cached.fetchedAt, cached.attemptedAt, cached.failures)
     if (cached.providers.length > 0) {
       root.providers = cached.providers
@@ -361,6 +499,7 @@ Panel {
       root.lastErrorMessage = cached.error
       root.errorText = cached.error
       root.nowMs = Date.now()
+      root.syncPaceLocks()
     } else if (cached.error !== "") {
       root.lastErrorMessage = cached.error
       root.errorText = cached.error
@@ -375,8 +514,17 @@ Panel {
       root.lastFetchMs,
       root.lastAttemptMs,
       root.fetchFailures,
-      root.lastErrorMessage
+      root.lastErrorMessage,
+      root.paceLocks
     ))
+  }
+
+  // Delete the usage cache and forget the numbers it held, then read again so
+  // the panel is not left showing figures that no longer exist on disk.
+  function clearCache() {
+    if (clearCacheProc.running) return
+    root.cacheMessage = ""
+    clearCacheProc.running = true
   }
 
   function nextAutoDelayMs() {
@@ -543,6 +691,7 @@ Panel {
     root.lastErrorMessage = ""
     root.errorText = ""
     root.nowMs = Date.now()
+    root.syncPaceLocks()
     Model.pollPublish(root, { fetchedAt: fetchedAt, providers: root.providers, history: root.history })
     writeCache()
     scheduleNextPoll(nextAutoDelayMs())
@@ -551,8 +700,13 @@ Panel {
 
   function handleFailure(message) {
     root.fetchFailures = Math.min(20, root.fetchFailures + 1)
-    root.lastErrorMessage = String(message || "Collector failed").slice(0, 240)
+    // A collector (or a custom nodeCommand) can write anything to stderr:
+    // mask key-shaped values before the text is shown or cached.
+    root.lastErrorMessage = Model.scrubText(String(message || "Collector failed"), 240)
+    root.stderrText = ""
     root.errorText = root.lastErrorMessage
+    root.nowMs = Date.now()
+    root.syncPaceLocks()
     Model.pollPublish(root, { fetchedAt: root.lastFetchMs, providers: root.providers, history: root.history })
     writeCache()
     scheduleNextPoll(nextAutoDelayMs())
@@ -591,6 +745,7 @@ Panel {
     onLoaded: {
       root.cacheLoadAttempted = true
       root.loadCache(text())
+      cacheModeProc.running = true
       if (root.pollLeader) {
         if (root.providers.length === 0) {
           root.requestFetch("auto")
@@ -599,6 +754,7 @@ Panel {
         }
       }
     }
+    onSaved: cacheModeProc.running = true
     onLoadFailed: {
       root.cacheLoadAttempted = true
       if (root.pollLeader) root.requestFetch("auto")
@@ -616,6 +772,38 @@ Panel {
     id: cacheDirProc
     command: ["install", "-d", "-m", "700", root.cacheDir]
     running: true
+  }
+
+  // FileView writes the cache atomically with the process umask (0644 under
+  // 022); the directory is 0700, but keep the file itself 0600 as well. This
+  // runs on the existing file after load and after every save.
+  Process {
+    id: cacheModeProc
+    command: ["chmod", "600", root.cachePath]
+  }
+
+  // The settings view's Clear Cache action: delete the file, forget what it
+  // held, and read every agent again.
+  Process {
+    id: clearCacheProc
+    command: ["rm", "-f", root.cachePath]
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        root.cacheMessage = "The cache could not be cleared"
+        return
+      }
+      root.providers = []
+      root.history = Model.emptyHistory()
+      root.paceLocks = []
+      root.lastFetchMs = 0
+      root.lastAttemptMs = 0
+      root.fetchFailures = 0
+      root.lastErrorMessage = ""
+      root.errorText = ""
+      root.cacheMessage = "Cleared"
+      root.clearManualCooldown()
+      if (root.pollLeader && !fetchProc.running) root.spawnFetch(false)
+    }
   }
 
   Process {
@@ -784,7 +972,7 @@ Panel {
     function refresh(): string { root.refreshNow(); return "ok" }
     // Opens the settings view and the OpenRouter management key editor. The
     // key itself never crosses IPC: this only opens the masked field.
-    function setupKey(): string { root.open(); root.settingsOpen = true; root.beginKeyEdit(); return "ok" }
+    function setupKey(): string { root.open(); root.settingsOpen = true; root.selectTab(3); root.beginKeyEdit(); return "ok" }
     function text(): string {
       var parts = []
       for (var i = 0; i < root.visibleProviders.length; i++) {
@@ -962,11 +1150,15 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: root.keyEditing || root.keyBusy
+      blocked: root.keyEditing || root.keyBusy || root.settingsFocusItem !== null
       onCloseRequested: {
         if (root.keyEditing) root.cancelKeyEdit()
         else if (root.settingsOpen) root.settingsOpen = false
         else root.close()
+      }
+      onTabRequested: function(direction) {
+        if (!root.settingsOpen) return
+        root.selectTab((root.settingsTab + direction + root.settingsTabNames.length) % root.settingsTabNames.length)
       }
       onTextKey: function(text) {
         if (text === "r") root.refreshNow()
@@ -1120,309 +1312,1023 @@ Panel {
             }
           }
 
-          // Settings live on their own view: the agent list keeps its space,
-          // and the key entry appears only when the gear opens this.
+          // Settings live on their own view, in five pages that mirror the Mac
+          // app: General, Agents, Thresholds, Advanced and About. The tab strip
+          // sits under the hero separator; the selected page is QML state only.
           Column {
             id: settingsColumn
             width: parent.width
-            spacing: Style.space(8)
+            spacing: Style.space(10)
             visible: root.settingsOpen
 
-            PanelSectionHeader {
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              text: "Agents"
-            }
-
-            Column {
+            Flickable {
+              id: settingsTabs
               width: parent.width
-              spacing: Style.space(6)
+              height: Math.max(Style.space(30), settingsTabRow.implicitHeight)
+              contentWidth: settingsTabRow.implicitWidth
+              contentHeight: height
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              flickableDirection: Flickable.HorizontalFlick
+              interactive: contentWidth > width
 
-              Repeater {
-                model: root.settingsProviders
+              Row {
+                id: settingsTabRow
+                spacing: Style.space(4)
 
-                delegate: Row {
-                  width: parent.width
-                  spacing: Style.space(8)
+                Repeater {
+                  model: root.settingsTabNames
 
-                  ProviderMark {
-                    id: toggleMark
-                    anchors.verticalCenter: parent.verticalCenter
-                    providerId: modelData.id
-                    markSize: Style.font.title
-                    color: root.foreground
-                  }
+                  delegate: Rectangle {
+                    id: settingsTabButton
+                    readonly property bool currentTab: index === root.settingsTab
+                    width: settingsTabLabel.implicitWidth + Style.space(14)
+                    height: settingsTabLabel.implicitHeight + Style.space(10)
+                    radius: Style.cornerRadius
+                    color: settingsTabArea.containsMouse && !settingsTabButton.currentTab
+                      ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                      : "transparent"
 
-                  Text {
-                    textFormat: Text.PlainText
-                    width: Math.max(0, parent.width - toggleMark.width - showToggle.width - parent.spacing * 2)
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: modelData.name + (modelData.available === false ? "  ·  not set up" : "")
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    elide: Text.ElideRight
-                  }
+                    Text {
+                      id: settingsTabLabel
+                      textFormat: Text.PlainText
+                      anchors.centerIn: parent
+                      text: modelData
+                      color: settingsTabButton.currentTab ? Commons.Color.accent : root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      font.bold: settingsTabButton.currentTab
+                    }
 
-                  ToggleSwitch {
-                    id: showToggle
-                    anchors.verticalCenter: parent.verticalCenter
-                    checked: root.isShown(modelData.id)
-                    trackHeight: Style.space(16)
-                    foreground: root.foreground
-                    accent: Commons.Color.accent
-                    onToggled: root.setShown(modelData.id, !root.isShown(modelData.id))
+                    Rectangle {
+                      visible: settingsTabButton.currentTab
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.bottom: parent.bottom
+                      anchors.leftMargin: Style.space(6)
+                      anchors.rightMargin: Style.space(6)
+                      height: Math.max(1, Math.round(Style.space(2)))
+                      radius: height / 2
+                      color: Commons.Color.accent
+                    }
+
+                    MouseArea {
+                      id: settingsTabArea
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        root.selectTab(index)
+                        keyCatcher.forceActiveFocus()
+                      }
+                    }
                   }
                 }
               }
             }
 
-            Text {
-              textFormat: Text.PlainText
+            // ------------------------------------------------------- General
+            Column {
               width: parent.width
-              text: "Hidden agents stay out of the bar and panel; re-enable them here."
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
+              spacing: Style.space(8)
+              visible: root.settingsTab === 0
 
-            PanelSectionHeader {
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              text: "OpenRouter"
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width
-              text: "A management key shows the whole account: this month's spend against its average, the credits left, and the keys that spent the most. It can create and delete API keys, so it is stored outside shell.json and is never shown again."
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-
-            Row {
-              width: parent.width
-              spacing: Style.space(6)
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "Bar"
+              }
 
               Text {
-                id: keyStatus
                 textFormat: Text.PlainText
-                width: Math.max(0, parent.width - keyActions.width - parent.spacing)
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.keyStatusText
-                color: root.keyMessage !== "" ? root.stateColor("warning") : root.foreground
+                width: parent.width
+                text: "Bar shows"
+                color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
-                wrapMode: Text.WordWrap
               }
 
               Row {
-                id: keyActions
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(2)
-
-                PanelActionButton {
-                  visible: !root.keyFromEnv
-                  iconText: "󰌋"
-                  tooltipText: root.keyStored ? "Change the management key" : "Set a management key"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  enabled: !root.keyBusy && !root.keyEditing
-                  onClicked: root.beginKeyEdit()
-                }
-
-                PanelActionButton {
-                  visible: root.keyStored
-                  iconText: "󰆴"
-                  tooltipText: "Remove the management key"
-                  foreground: root.foreground
-                  hoverColor: root.urgent
-                  fontFamily: root.fontFamily
-                  enabled: !root.keyBusy
-                  onClicked: root.removeKey()
-                }
-              }
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width
-              visible: root.keyFromEnv
-              text: "Set in the environment. Unset OPENROUTER_MANAGEMENT_KEY to manage it here."
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width
-              visible: !root.keyStored && !root.keyFromEnv && !root.keyEditing && !root.keyBusy
-              text: "Create one at openrouter.ai/settings/management-keys, then paste it here."
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.underline: keySetupArea.containsMouse
-              wrapMode: Text.WordWrap
-
-              MouseArea {
-                id: keySetupArea
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: Qt.openUrlExternally("https://openrouter.ai/settings/management-keys")
-              }
-            }
-
-            Column {
-              width: parent.width
-              spacing: Style.space(4)
-              visible: root.keyEditing
-
-              onVisibleChanged: if (visible) Qt.callLater(function() { keyField.forceActiveFocus() })
-
-              Row {
+                id: styleRow
                 width: parent.width
                 spacing: Style.space(4)
 
+                Repeater {
+                  model: [
+                    { label: "Bars", value: "bars" },
+                    { label: "Text", value: "text" },
+                    { label: "Marks", value: "icon" }
+                  ]
+
+                  delegate: Rectangle {
+                    id: styleButton
+                    readonly property bool selected: root.barStyle === modelData.value
+                    width: (styleRow.width - styleRow.spacing * 2) / 3
+                    height: styleLabel.implicitHeight + Style.space(10)
+                    radius: Style.cornerRadius
+                    color: styleButton.selected
+                      ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                      : (styleArea.containsMouse
+                        ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                        : "transparent")
+                    border.width: 1
+                    border.color: styleButton.selected ? Commons.Color.accent : "transparent"
+
+                    Text {
+                      id: styleLabel
+                      textFormat: Text.PlainText
+                      anchors.centerIn: parent
+                      width: parent.width - Style.space(6)
+                      horizontalAlignment: Text.AlignHCenter
+                      text: modelData.label
+                      color: styleButton.selected ? Commons.Color.accent : root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      font.bold: styleButton.selected
+                      elide: Text.ElideRight
+                    }
+
+                    MouseArea {
+                      id: styleArea
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.saveSetting("barStyle", modelData.value)
+                    }
+                  }
+                }
+              }
+
+              SettingsCaption {
+                text: root.barStyle === "text"
+                  ? "Each agent's mark with its short percentages."
+                  : (root.barStyle === "icon"
+                    ? "Marks only; the panel has the numbers."
+                    : "Each agent's mark with up to three tiny limit meters.")
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: Math.max(0, parent.width - refreshStepper.width - parent.spacing)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Refresh interval (seconds)"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideRight
+                }
+
+                Stepper {
+                  id: refreshStepper
+                  anchors.verticalCenter: parent.verticalCenter
+                  value: root.refreshIntervalSec
+                  low: 60
+                  high: 3600
+                  increment: 60
+                  onChanged: function(next) { root.saveSetting("refreshIntervalSec", next) }
+                }
+              }
+
+              SettingsCaption {
+                text: "How often every agent is read. A manual refresh is allowed every 30 seconds; failed reads back off up to 10 minutes."
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: Math.max(0, parent.width - activityToggle.width - parent.spacing)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Show each agent's local activity"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideRight
+                }
+
+                ToggleSwitch {
+                  id: activityToggle
+                  anchors.verticalCenter: parent.verticalCenter
+                  checked: root.showActivity
+                  trackHeight: Style.space(16)
+                  foreground: root.foreground
+                  accent: Commons.Color.accent
+                  onToggled: root.saveSetting("showActivity", !root.showActivity)
+                }
+              }
+
+              SettingsCaption {
+                text: "Today's prompts and tokens per agent, read from the records the agents already keep. No prompts leave this machine."
+              }
+            }
+
+            // -------------------------------------------------------- Agents
+            Column {
+              width: parent.width
+              spacing: Style.space(8)
+              visible: root.settingsTab === 1
+
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "Agents"
+              }
+
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Repeater {
+                  model: root.settingsProviders
+
+                  delegate: Row {
+                    width: parent.width
+                    spacing: Style.space(8)
+
+                    ProviderMark {
+                      id: toggleMark
+                      anchors.verticalCenter: parent.verticalCenter
+                      providerId: modelData.id
+                      markSize: Style.font.title
+                      color: root.foreground
+                    }
+
+                    Text {
+                      textFormat: Text.PlainText
+                      width: Math.max(0, parent.width - toggleMark.width - showToggle.width - parent.spacing * 2)
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: modelData.name + (modelData.available === false ? "  ·  not set up" : "")
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      elide: Text.ElideRight
+                    }
+
+                    ToggleSwitch {
+                      id: showToggle
+                      anchors.verticalCenter: parent.verticalCenter
+                      checked: root.isShown(modelData.id)
+                      trackHeight: Style.space(16)
+                      foreground: root.foreground
+                      accent: Commons.Color.accent
+                      onToggled: root.setShown(modelData.id, !root.isShown(modelData.id))
+                    }
+                  }
+                }
+              }
+
+              SettingsCaption {
+                text: "Turning an agent off hides it from both the bar and the panel; switch it back on here. Agents with no plan, key or usage stay out automatically."
+              }
+
+              SettingsCaption {
+                text: "Order: drag an agent's row in the panel's agent list (the ⠿ handle) to change where it appears in the bar and the panel."
+              }
+            }
+
+            // ---------------------------------------------------- Thresholds
+            Column {
+              width: parent.width
+              spacing: Style.space(8)
+              visible: root.settingsTab === 2
+
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "Thresholds"
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: "Color windows by"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              Row {
+                id: modeRow
+                width: parent.width
+                spacing: Style.space(4)
+
+                Repeater {
+                  model: [
+                    { label: "How full they are", value: false },
+                    { label: "Their pace", value: true }
+                  ]
+
+                  delegate: Rectangle {
+                    id: modeButton
+                    readonly property bool selected: root.dynamicThresholds === modelData.value
+                    width: (modeRow.width - modeRow.spacing) / 2
+                    height: modeLabel.implicitHeight + Style.space(10)
+                    radius: Style.cornerRadius
+                    color: modeButton.selected
+                      ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                      : (modeArea.containsMouse
+                        ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                        : "transparent")
+                    border.width: 1
+                    border.color: modeButton.selected ? Commons.Color.accent : "transparent"
+
+                    Text {
+                      id: modeLabel
+                      textFormat: Text.PlainText
+                      anchors.centerIn: parent
+                      width: parent.width - Style.space(6)
+                      horizontalAlignment: Text.AlignHCenter
+                      text: modelData.label
+                      color: modeButton.selected ? Commons.Color.accent : root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      font.bold: modeButton.selected
+                      elide: Text.ElideRight
+                    }
+
+                    MouseArea {
+                      id: modeArea
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.saveSetting("dynamicThresholds", modelData.value)
+                    }
+                  }
+                }
+              }
+
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+                visible: !root.dynamicThresholds
+
+                ThresholdSlider {
+                  label: "Warning at"
+                  value: root.warnPercent
+                  low: 0
+                  high: 100
+                  stepBy: 5
+                  settingKey: "warnPercent"
+                }
+
+                ThresholdSlider {
+                  label: "Critical at"
+                  value: root.criticalPercent
+                  low: 0
+                  high: 100
+                  stepBy: 5
+                  settingKey: "criticalPercent"
+                }
+
+                SettingsCaption {
+                  text: "Meters turn the warning color at this share of a window and the critical color at the second. A window the source marks as limited is always critical."
+                }
+              }
+
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+                visible: root.dynamicThresholds
+
+                ThresholdSlider {
+                  label: "Warning at pace"
+                  value: root.paceWarnPercent
+                  low: 50
+                  high: 400
+                  stepBy: 5
+                  settingKey: "paceWarnPercent"
+                }
+
+                ThresholdSlider {
+                  label: "Critical at pace"
+                  value: root.paceCriticalPercent
+                  low: 50
+                  high: 400
+                  stepBy: 5
+                  settingKey: "paceCriticalPercent"
+                }
+
+                ThresholdSlider {
+                  label: "Ignore the first"
+                  suffix: "used"
+                  value: root.paceIgnoreUsagePercent
+                  low: 0
+                  high: 60
+                  stepBy: 1
+                  settingKey: "paceIgnoreUsagePercent"
+                }
+
+                ThresholdSlider {
+                  label: "Hold for the last"
+                  suffix: "of time"
+                  value: root.paceLockTimePercent
+                  low: 0
+                  high: 50
+                  stepBy: 1
+                  settingKey: "paceLockTimePercent"
+                }
+
+                SettingsCaption {
+                  text: "Pace is the share of a window used divided by the share of its time gone: at 100% the window runs out exactly when it resets. Nothing is colored until the first share is used, and over the last stretch of a window the color from just before it holds. A full or limited window is always critical."
+                }
+              }
+
+              SettingsCaption {
+                text: "OpenRouter stays yellow when this cycle is over the previous one, in both modes."
+              }
+
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "Colors"
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: Style.space(100)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Warning color"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideRight
+                }
+
                 TextField {
-                  id: keyField
-                  width: Math.max(0, parent.width - keyStoreBtn.width - keyRevealBtn.width - parent.spacing * 2)
-                  password: true
-                  revealed: root.keyRevealed
-                  placeholderText: "sk-or-v1-…"
+                  id: warningColorField
+                  width: Math.max(0, parent.width - Style.space(100) - warningSwatch.width - parent.spacing * 2)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.warningColor
+                  placeholderText: "theme"
                   foreground: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
                   horizontalPadding: Style.spacing.controlGap
                   verticalPadding: Style.spacing.controlPaddingY
-                  text: root.keyDraft
-                  enabled: !root.keyBusy
-                  onTextChanged: if (root.keyEditing && text !== root.keyDraft) root.keyDraft = text
-                  onAccepted: root.submitKey()
-                  Keys.onEscapePressed: root.cancelKeyEdit()
+                  onEditingFinished: if (!root.saveColor("warningColor", text)) text = root.warningColor
+                  onAccepted: {
+                    if (!root.saveColor("warningColor", text)) text = root.warningColor
+                    keyCatcher.forceActiveFocus()
+                  }
+                  onActiveFocusChanged: {
+                    if (activeFocus) root.settingsFocusItem = warningColorField
+                    else if (root.settingsFocusItem === warningColorField) root.settingsFocusItem = null
+                  }
+                  Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+                }
+
+                Rectangle {
+                  id: warningSwatch
+                  width: Style.space(16)
+                  height: width
+                  radius: height / 2
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: root.stateColor("warning")
+                  border.width: 1
+                  border.color: root.track
+                }
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: Style.space(100)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Critical color"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideRight
+                }
+
+                TextField {
+                  id: criticalColorField
+                  width: Math.max(0, parent.width - Style.space(100) - criticalSwatch.width - parent.spacing * 2)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.criticalColor
+                  placeholderText: "theme"
+                  foreground: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  horizontalPadding: Style.spacing.controlGap
+                  verticalPadding: Style.spacing.controlPaddingY
+                  onEditingFinished: if (!root.saveColor("criticalColor", text)) text = root.criticalColor
+                  onAccepted: {
+                    if (!root.saveColor("criticalColor", text)) text = root.criticalColor
+                    keyCatcher.forceActiveFocus()
+                  }
+                  onActiveFocusChanged: {
+                    if (activeFocus) root.settingsFocusItem = criticalColorField
+                    else if (root.settingsFocusItem === criticalColorField) root.settingsFocusItem = null
+                  }
+                  Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+                }
+
+                Rectangle {
+                  id: criticalSwatch
+                  width: Style.space(16)
+                  height: width
+                  radius: height / 2
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: root.stateColor("critical")
+                  border.width: 1
+                  border.color: root.track
+                }
+              }
+
+              SettingsCaption {
+                text: "Hex color (#rrggbb); empty keeps the theme. Agent marks always use the panel's own foreground color."
+              }
+
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "Preview"
+              }
+
+              Row {
+                id: previewRow
+                width: parent.width
+                spacing: Style.space(10)
+
+                Repeater {
+                  model: root.previewSamples
+
+                  delegate: Column {
+                    width: (previewRow.width - previewRow.spacing * 2) / 3
+                    spacing: Style.space(4)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      width: parent.width
+                      text: modelData.value
+                      color: root.stateColor(modelData.state)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                      elide: Text.ElideRight
+                    }
+
+                    MeterBar {
+                      percent: modelData.percent
+                      fill: root.stateColor(modelData.state)
+                    }
+
+                    Text {
+                      textFormat: Text.PlainText
+                      width: parent.width
+                      visible: modelData.paceText !== ""
+                      text: modelData.paceText
+                      color: root.stateColor(modelData.state)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      elide: Text.ElideRight
+                    }
+                  }
+                }
+              }
+
+              SettingsCaption {
+                text: root.dynamicThresholds
+                  ? "Sample windows halfway through their time, so each pace is twice the share used."
+                  : "The warning and critical levels, in their configured colors."
+              }
+            }
+
+            // ------------------------------------------------------ Advanced
+            Column {
+              width: parent.width
+              spacing: Style.space(8)
+              visible: root.settingsTab === 3
+
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "OpenRouter"
+              }
+
+              SettingsCaption {
+                text: "A management key shows the whole account: this month's spend against its average, the credits left, and the keys that spent the most. It can create and delete API keys, so it is stored outside shell.json and is never shown again."
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  id: keyStatus
+                  textFormat: Text.PlainText
+                  width: Math.max(0, parent.width - keyActions.width - parent.spacing)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.keyStatusText
+                  color: root.keyMessage !== "" ? root.stateColor("warning") : root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  wrapMode: Text.WordWrap
+                }
+
+                Row {
+                  id: keyActions
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
+
+                  PanelActionButton {
+                    visible: !root.keyFromEnv
+                    iconText: "󰌋"
+                    tooltipText: root.keyStored ? "Change the management key" : "Set a management key"
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    enabled: !root.keyBusy && !root.keyEditing
+                    onClicked: root.beginKeyEdit()
+                  }
+
+                  PanelActionButton {
+                    visible: root.keyStored
+                    iconText: "󰆴"
+                    tooltipText: "Remove the management key"
+                    foreground: root.foreground
+                    hoverColor: root.urgent
+                    fontFamily: root.fontFamily
+                    enabled: !root.keyBusy
+                    onClicked: root.removeKey()
+                  }
+                }
+              }
+
+              SettingsCaption {
+                visible: root.keyFromEnv
+                text: "Set in the environment. Unset OPENROUTER_MANAGEMENT_KEY to manage it here."
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: !root.keyStored && !root.keyFromEnv && !root.keyEditing && !root.keyBusy
+                text: "Create one at openrouter.ai/settings/management-keys, then paste it here."
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.underline: keySetupArea.containsMouse
+                wrapMode: Text.WordWrap
+
+                MouseArea {
+                  id: keySetupArea
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: Qt.openUrlExternally("https://openrouter.ai/settings/management-keys")
+                }
+              }
+
+              Column {
+                width: parent.width
+                spacing: Style.space(4)
+                visible: root.keyEditing
+
+                onVisibleChanged: if (visible) Qt.callLater(function() { keyField.forceActiveFocus() })
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(4)
+
+                  TextField {
+                    id: keyField
+                    width: Math.max(0, parent.width - keyStoreBtn.width - keyRevealBtn.width - parent.spacing * 2)
+                    password: true
+                    revealed: root.keyRevealed
+                    placeholderText: "sk-or-v1-…"
+                    foreground: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                    horizontalPadding: Style.spacing.controlGap
+                    verticalPadding: Style.spacing.controlPaddingY
+                    text: root.keyDraft
+                    enabled: !root.keyBusy
+                    onTextChanged: if (root.keyEditing && text !== root.keyDraft) root.keyDraft = text
+                    onAccepted: root.submitKey()
+                    Keys.onEscapePressed: root.cancelKeyEdit()
+                  }
+
+                  PanelActionButton {
+                    id: keyStoreBtn
+                    iconText: "󰄬"
+                    tooltipText: "Store the key"
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    enabled: !root.keyBusy && root.keyDraft.trim().length >= 16
+                    onClicked: root.submitKey()
+                  }
+
+                  PanelActionButton {
+                    id: keyRevealBtn
+                    iconText: root.keyRevealed ? "󰈉" : "󰈈"
+                    tooltipText: root.keyRevealed ? "Hide the key" : "Show the key"
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.keyRevealed = !root.keyRevealed
+                  }
+                }
+
+                SettingsCaption {
+                  text: "Esc cancels. The key is stored in the Secret Service (or a 0600 file if none answers)."
+                }
+              }
+
+              SettingsCaption {
+                visible: root.keyMessage !== ""
+                tint: root.stateColor("warning")
+                text: root.keyMessage
+              }
+
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "Account view"
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: Math.max(0, parent.width - keyRowsStepper.width - parent.spacing)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Top keys shown"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideRight
+                }
+
+                Stepper {
+                  id: keyRowsStepper
+                  anchors.verticalCenter: parent.verticalCenter
+                  value: root.openrouterKeyRows
+                  low: 0
+                  high: 12
+                  onChanged: function(next) { root.saveSetting("openrouterKeyRows", next) }
+                }
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: Math.max(0, parent.width - monthsStepper.width - parent.spacing)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Average of the last N months"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideRight
+                }
+
+                Stepper {
+                  id: monthsStepper
+                  anchors.verticalCenter: parent.verticalCenter
+                  value: root.openrouterAverageMonths
+                  low: 0
+                  high: 12
+                  onChanged: function(next) { root.saveSetting("openrouterAverageMonths", next) }
+                }
+              }
+
+              SettingsCaption {
+                text: "0 top keys hides the key rows; 0 months shows dollars only and makes no analytics request."
+              }
+
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "Paths and commands"
+              }
+
+              PathFieldRow {
+                label: "Grok home"
+                value: root.grokHome
+                settingKey: "grokHome"
+                placeholder: "~/.grok"
+              }
+
+              PathFieldRow {
+                label: "Grok Bot cache"
+                value: root.botHome
+                settingKey: "botHome"
+                placeholder: "~/.config/Grok Bot/…"
+              }
+
+              PathFieldRow {
+                label: "Antigravity home"
+                value: root.antigravityHome
+                settingKey: "antigravityHome"
+                placeholder: "~/.gemini/antigravity-cli"
+              }
+
+              PathFieldRow {
+                label: "OpenCode auth file"
+                value: root.authFile
+                settingKey: "authFile"
+                placeholder: "~/.local/share/opencode/auth.json"
+              }
+
+              PathFieldRow {
+                label: "Node"
+                value: root.nodeCommand
+                settingKey: "nodeCommand"
+                placeholder: "node on the login PATH"
+              }
+
+              PathFieldRow {
+                label: "opencode"
+                value: root.opencodeCommand
+                settingKey: "opencodeCommand"
+                placeholder: "opencode on the login PATH"
+              }
+
+              PathFieldRow {
+                label: "codex"
+                value: root.codexCommand
+                settingKey: "codexCommand"
+                placeholder: "omarchy-agent-usage-codex"
+              }
+
+              PathFieldRow {
+                label: "claude"
+                value: root.claudeCommand
+                settingKey: "claudeCommand"
+                placeholder: "omarchy-agent-usage-claude"
+              }
+
+              SettingsCaption {
+                text: "Leave empty to find each tool on your login shell's PATH, then fall back to the records the agent already keeps."
+              }
+
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "Cache"
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: root.cachePath
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideMiddle
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(4)
+
+                PanelActionButton {
+                  id: clearCacheButton
+                  iconText: "󰆴"
+                  tooltipText: "Clear the cache"
+                  foreground: root.foreground
+                  hoverColor: root.urgent
+                  fontFamily: root.fontFamily
+                  enabled: !clearCacheProc.running
+                  onClicked: root.clearCache()
                 }
 
                 PanelActionButton {
-                  id: keyStoreBtn
-                  iconText: "󰄬"
-                  tooltipText: "Store the key"
+                  id: refreshCacheButton
+                  iconText: "󰑐"
+                  tooltipText: "Refresh every agent now"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
-                  enabled: !root.keyBusy && root.keyDraft.trim().length >= 16
-                  onClicked: root.submitKey()
+                  enabled: !root.busy && !root.refreshCoolingDown
+                  onClicked: root.refreshNow()
                 }
 
-                PanelActionButton {
-                  id: keyRevealBtn
-                  iconText: root.keyRevealed ? "󰈉" : "󰈈"
-                  tooltipText: root.keyRevealed ? "Hide the key" : "Show the key"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.keyRevealed = !root.keyRevealed
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Math.max(0, parent.width - clearCacheButton.width - refreshCacheButton.width - parent.spacing * 2)
+                  text: root.cacheMessage
+                  visible: text !== ""
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                }
+              }
+
+              SettingsCaption {
+                text: "Clears the displayed numbers, reset times and pace readings, then reads every agent again. The cache holds no keys, prompts or tokens."
+              }
+            }
+
+            // --------------------------------------------------------- About
+            Column {
+              width: parent.width
+              spacing: Style.space(6)
+              visible: root.settingsTab === 4
+
+              PanelSectionHeader {
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                text: "About"
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: "Agent Meters"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.subtitle
+                font.bold: true
+                elide: Text.ElideRight
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: "Version 1.4.0"
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: "OpenRouter, OpenCode, Grok, Codex, Claude and Antigravity limits in the bar. A port of The Agentic Apple."
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: "github.com/crueber/omarchy-plugin-agent-meters"
+                color: Commons.Color.accent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.underline: aboutLinkArea.containsMouse
+                elide: Text.ElideRight
+
+                MouseArea {
+                  id: aboutLinkArea
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.openDocs()
                 }
               }
 
               Text {
                 textFormat: Text.PlainText
                 width: parent.width
-                text: "Esc cancels. The key is stored in the Secret Service (or a 0600 file if none answers)."
+                text: "License: MIT. Product names and marks belong to their owners."
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.WordWrap
               }
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width
-              visible: root.keyMessage !== ""
-              text: root.keyMessage
-              color: root.stateColor("warning")
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-
-            PanelSectionHeader {
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              text: "Account view"
-            }
-
-            Row {
-              width: parent.width
-              spacing: Style.space(6)
 
               Text {
                 textFormat: Text.PlainText
-                width: Math.max(0, parent.width - keyRowsStepper.width - parent.spacing)
-                anchors.verticalCenter: parent.verticalCenter
-                text: "Top keys shown"
-                color: root.foreground
+                width: parent.width
+                text: "Cache: " + root.cachePath
+                color: root.dim
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                elide: Text.ElideRight
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WrapAnywhere
               }
-
-              Stepper {
-                id: keyRowsStepper
-                anchors.verticalCenter: parent.verticalCenter
-                value: root.openrouterKeyRows
-                low: 0
-                high: 12
-                onChanged: function(next) { root.saveSetting("openrouterKeyRows", next) }
-              }
-            }
-
-            Row {
-              width: parent.width
-              spacing: Style.space(6)
 
               Text {
                 textFormat: Text.PlainText
-                width: Math.max(0, parent.width - monthsStepper.width - parent.spacing)
-                anchors.verticalCenter: parent.verticalCenter
-                text: "Average of the last N months"
-                color: root.foreground
+                width: parent.width
+                text: root.footerText
+                color: root.dim
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                elide: Text.ElideRight
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
               }
-
-              Stepper {
-                id: monthsStepper
-                anchors.verticalCenter: parent.verticalCenter
-                value: root.openrouterAverageMonths
-                low: 0
-                high: 12
-                onChanged: function(next) { root.saveSetting("openrouterAverageMonths", next) }
-              }
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width
-              text: "0 top keys hides the key rows; 0 months shows dollars only and makes no analytics request."
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width
-              text: "Bar style, thresholds and other settings stay in the widget's settings."
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
             }
           }
         }
@@ -1510,11 +2416,12 @@ Panel {
     property int value: 0
     property int low: 0
     property int high: 99
+    property int increment: 1
     signal changed(int value)
     spacing: Style.space(2)
 
     function step(delta) {
-      var next = Math.max(stepper.low, Math.min(stepper.high, stepper.value + delta))
+      var next = Math.max(stepper.low, Math.min(stepper.high, stepper.value + delta * stepper.increment))
       if (next !== stepper.value) stepper.changed(next)
     }
 
@@ -1530,7 +2437,7 @@ Panel {
     Text {
       textFormat: Text.PlainText
       anchors.verticalCenter: parent.verticalCenter
-      width: Style.space(20)
+      width: Style.space(24)
       horizontalAlignment: Text.AlignHCenter
       text: String(stepper.value)
       color: root.foreground
@@ -1546,6 +2453,152 @@ Panel {
       fontFamily: root.fontFamily
       enabled: stepper.value < stepper.high
       onClicked: stepper.step(1)
+    }
+  }
+
+  // Dim caption under a settings control.
+  component SettingsCaption: Text {
+    property color tint: root.dim
+    width: parent ? parent.width : 0
+    textFormat: Text.PlainText
+    color: tint
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
+    wrapMode: Text.WordWrap
+  }
+
+  // A labeled percent slider for the Thresholds page. PanelSlider snaps whole
+  // numbers itself; the setting's own step is applied before it is written.
+  component ThresholdSlider: Column {
+    id: threshold
+
+    property string label: ""
+    property string suffix: ""
+    property int value: 0
+    property int low: 0
+    property int high: 100
+    property int stepBy: 1
+    property string settingKey: ""
+    // The value shown while a drag is in flight; persisted once it settles.
+    property int pendingValue: -1
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(2)
+
+    function apply(next) {
+      if (threshold.settingKey === "") return
+      var stepped = Math.round(next / threshold.stepBy) * threshold.stepBy
+      stepped = Math.max(threshold.low, Math.min(threshold.high, stepped))
+      if (stepped === threshold.value) return
+      root.saveSettingLocal(threshold.settingKey, stepped)
+      threshold.pendingValue = stepped
+      persistTimer.restart()
+    }
+
+    function flush() {
+      if (threshold.pendingValue < 0) return
+      persistTimer.stop()
+      root.persistSetting(threshold.settingKey)
+      threshold.pendingValue = -1
+    }
+
+    Timer {
+      id: persistTimer
+      interval: 300
+      repeat: false
+      onTriggered: threshold.flush()
+    }
+
+    Row {
+      width: parent.width
+      spacing: Style.space(4)
+
+      Text {
+        textFormat: Text.PlainText
+        width: Math.max(0, parent.width - thresholdValue.width - parent.spacing)
+        text: threshold.label
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        elide: Text.ElideRight
+      }
+
+      Text {
+        id: thresholdValue
+        textFormat: Text.PlainText
+        text: threshold.value + "%" + (threshold.suffix !== "" ? " " + threshold.suffix : "")
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+      }
+    }
+
+    PanelSlider {
+      width: parent.width
+      value: threshold.value
+      minimum: threshold.low
+      maximum: threshold.high
+      step: threshold.stepBy
+      integer: true
+      bar: root.bar
+
+      onMoved: function(next) { threshold.apply(next) }
+      onReleased: function(next) {
+        threshold.apply(next)
+        threshold.flush()
+      }
+    }
+  }
+
+  // An optional path or command on the Advanced page; writes on Enter or when
+  // the field loses focus.
+  component PathFieldRow: Row {
+    id: pathRow
+
+    property string label: ""
+    property string value: ""
+    property string placeholder: ""
+    property string settingKey: ""
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(6)
+
+    function persist() {
+      var next = pathField.text.trim()
+      if (next !== pathRow.value) root.saveSetting(pathRow.settingKey, next)
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      width: Math.max(0, Math.round(parent.width * 0.38))
+      anchors.verticalCenter: parent.verticalCenter
+      text: pathRow.label
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      elide: Text.ElideRight
+    }
+
+    TextField {
+      id: pathField
+      width: Math.max(0, parent.width - Math.round(parent.width * 0.38) - parent.spacing)
+      text: pathRow.value
+      placeholderText: pathRow.placeholder
+      foreground: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.body
+      horizontalPadding: Style.spacing.controlGap
+      verticalPadding: Style.spacing.controlPaddingY
+      onActiveFocusChanged: {
+        if (activeFocus) root.settingsFocusItem = pathField
+        else if (root.settingsFocusItem === pathField) root.settingsFocusItem = null
+      }
+      onEditingFinished: pathRow.persist()
+      onAccepted: {
+        pathRow.persist()
+        keyCatcher.forceActiveFocus()
+      }
+      Keys.onEscapePressed: keyCatcher.forceActiveFocus()
     }
   }
 
@@ -1719,7 +2772,7 @@ Panel {
             textFormat: Text.PlainText
             width: parent.width
             visible: text !== ""
-            text: Model.windowCaption(modelData, root.nowMs)
+            text: Model.windowCaption(modelData, root.nowMs, root.orOptions)
             color: modelData.over ? root.stateColor("yellow") : root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
@@ -1727,6 +2780,19 @@ Panel {
           }
         }
       }
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      width: parent.width
+      visible: root.dynamicThresholds && section.provider !== null && sectionWindows().length > 0
+      text: "Pace · warning at " + root.paceWarnPercent + "% · critical at "
+        + root.paceCriticalPercent + "% · ignore the first "
+        + root.paceIgnoreUsagePercent + "% used"
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
     }
 
     Row {
@@ -1787,7 +2853,8 @@ Panel {
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               text: Model.formatCurrency(modelData.spent) + " / " + Model.formatCurrency(modelData.limit)
-              color: root.stateColor(Model.stateOf(modelData.percent, root.warnPercent, root.criticalPercent))
+              color: root.stateColor(Model.budgetState(modelData, section.provider,
+                root.warnPercent, root.criticalPercent, root.orOptions))
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
               font.bold: true
@@ -1796,7 +2863,8 @@ Panel {
 
           MeterBar {
             percent: modelData.percent
-            fill: root.stateColor(Model.stateOf(modelData.percent, root.warnPercent, root.criticalPercent))
+            fill: root.stateColor(Model.budgetState(modelData, section.provider,
+              root.warnPercent, root.criticalPercent, root.orOptions))
           }
         }
       }

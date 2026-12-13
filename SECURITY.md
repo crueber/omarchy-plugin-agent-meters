@@ -45,9 +45,12 @@ Omarchy marketplace, and review changes like any other shell plugin.
   (*Limits paused*), `agy -p /usage --output-format json` in an empty temporary
   directory at most once every 10 minutes.
 
-No prompt text, response text, session content, or account identity is read
-into the widget's cache or displayed. Saved agent tokens are strictly
-read-only and are never refreshed or written back.
+No prompt text, response text or session content is read into the widget's
+cache or displayed. The only account-level label shown and cached is the
+OpenCode workspace name, displayed as that agent's tier (the plan sits beside
+it, e.g. `workspace · Go`); with a management key, OpenRouter key names, spend
+and limits are cached too (see [Secrets](#secrets)). Saved agent tokens are
+strictly read-only and are never refreshed or written back.
 
 ## Network access
 
@@ -69,8 +72,7 @@ default port 443, no userinfo, no redirects) and refused for any other host:
   `GET /console/api/policies/current-budgets` (OpenCode direct read with the
   saved sign-in; any non-`opencode.ai` server address in `opencode.db` is
   refused).
-- `https://daily-cloudcode-pa.googleapis.com` (and `cloudcode-pa.googleapis.com`
-  in the allowlist): `POST /v1internal:{loadCodeAssist,retrieveUserQuotaSummary,
+- `https://daily-cloudcode-pa.googleapis.com`: `POST /v1internal:{loadCodeAssist,retrieveUserQuotaSummary,
   fetchAvailableModels,retrieveUserQuota}` (Antigravity read-only OAuth
   fallback).
 - Loopback `127.0.0.1` only: Connect-RPC POST to a running local Antigravity
@@ -88,11 +90,13 @@ There is no telemetry and no analytics.
 - Keys and tokens are never printed, renewed, cached in the widget's cache,
   written to `shell.json`, or passed on a command line.
 - Saved tokens are re-read at request time and dropped after the request.
-- The cache at `~/.cache/agent-meters/usage.json` (and the non-secret
-  `~/.cache/agent-meters/antigravity-cli.json` 10-minute cooldown memo) sits in
-  a mode-`0700` directory and contains only displayed numbers, reset times, the
-  masked OpenRouter key label, OpenRouter cycle history/analytics average, and
-  (with a management key) listed key names, spend and limits.
+- The cache at `~/.cache/agent-meters/usage.json` (mode `0600` in a mode-`0700`
+  directory) and the non-secret `~/.cache/agent-meters/antigravity-cli.json`
+  10-minute cooldown memo (mode `0600`, written atomically) contain only
+  displayed numbers, reset times, window lengths, the pace locks (the pre-hold
+  reading of each threshold window), the masked OpenRouter key label,
+  OpenRouter cycle history/analytics average, and (with a management key)
+  listed key names, spend and limits.
 
 ### The OpenRouter management key
 
@@ -140,10 +144,11 @@ The panel's settings view (the gear) runs the same helper. Its masked
 `setting()` key, which is what flows into `shell.json`); on submit the property
 is handed to the helper's stdin and cleared, the field is hidden, and only the
 helper's exit status is read. The panel never displays or logs the key. The
-settings page still has no field for it. As with any password typed into a
-window, a screen recorder or a screenshot taken while the field is revealed can
-capture it, which is why the field starts masked and is cleared on submit or
-Esc.
+generic widget-settings page (and `shell.json`) still has no field for it. As
+with any password typed into a window, a screen recorder or a screenshot taken
+while the field is revealed can capture it, which is why the field starts
+masked and is cleared on submit or Esc, when the settings view closes, and
+when leaving the Advanced tab.
 
 **Use.** The key is sent only to `https://openrouter.ai` in the
 `Authorization: Bearer` header. Error messages from the network or from

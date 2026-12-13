@@ -919,37 +919,119 @@ function cliMemoPath() {
   return base ? path.join(base, 'agent-meters', 'antigravity-cli.json') : ''
 }
 
+function currentUid() {
+  return typeof process.getuid === 'function' ? process.getuid() : -1
+}
+
+// The memo is only a timer, but it must not be redirectable: accept a regular
+// file this user owns that group/world cannot write, never a symlink.
+function isOwnRegularFile(stat) {
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return false
+  if ((stat.mode & 0o022) !== 0) return false
+  const uid = currentUid()
+  return uid < 0 || stat.uid === uid
+}
+
 function readCliMemo() {
   const file = cliMemoPath()
   if (!file) return null
+  let fd = -1
   try {
-    const stat = fs.statSync(file)
-    if (!stat.isFile() || stat.size > 65536) return null
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (!isOwnRegularFile(fs.lstatSync(file))) return null
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)
+    fd = fs.openSync(file, flags)
+    const stat = fs.fstatSync(fd)
+    if (!isOwnRegularFile(stat) || stat.size <= 0 || stat.size > 65536) return null
+    const doc = JSON.parse(fs.readFileSync(fd, 'utf8'))
     if (!doc || typeof doc !== 'object') return null
     const ranAt = number(doc.ranAt)
     if (ranAt === null) return null
     return { ranAt: ranAt, limits: Array.isArray(doc.limits) ? doc.limits : [] }
   } catch (e) {
     return null
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd) } catch (e) {}
+    }
   }
 }
 
 function writeCliMemo(ranAt, limits) {
   const file = cliMemoPath()
-  if (!file) return
+  if (!file) return false
+  const dir = path.dirname(file)
+  let temp = ''
+  let fd = -1
   try {
-    const dir = path.dirname(file)
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-    fs.writeFileSync(file, JSON.stringify({ ranAt: ranAt, limits: limits || [] }) + '\n', { mode: 0o600 })
-  } catch (e) {}
+    // Only the leaf cache directory is checked: XDG_CACHE_HOME itself is often a
+    // symlink to another disk, which is a supported layout.
+    if (!fs.lstatSync(dir).isDirectory()) return false
+    let existing = null
+    try {
+      existing = fs.lstatSync(file)
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') return false
+    }
+    if (existing && !isOwnRegularFile(existing)) return false
+    const payload = JSON.stringify({ ranAt: ranAt, limits: limits || [] }) + '\n'
+    for (let attempt = 0; attempt < 3 && !temp; attempt++) {
+      const candidate = path.join(dir, '.antigravity-cli-' + process.pid + '-'
+        + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10) + '.tmp')
+      try {
+        fd = fs.openSync(candidate, 'wx', 0o600)
+        temp = candidate
+      } catch (e) {
+        if (!e || e.code !== 'EEXIST') return false
+      }
+    }
+    if (!temp || fd < 0) return false
+    fs.writeFileSync(fd, payload)
+    fs.closeSync(fd)
+    fd = -1
+    fs.renameSync(temp, file)
+    temp = ''
+    return true
+  } catch (e) {
+    return false
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd) } catch (e) {}
+    }
+    if (temp) {
+      try { fs.rmSync(temp, { force: true }) } catch (e) {}
+    }
+  }
+}
+
+// `agy` runs in a brand-new private directory: a predictable path in the temp
+// directory could be pre-created as a symlink or an attacker-owned directory and
+// would then choose (or observe) the working directory of the CLI run.
+function createPrivateTempDir() {
+  let dir = ''
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-meters-agy-'))
+    fs.chmodSync(dir, 0o700)
+    const stat = fs.lstatSync(dir)
+    const uid = currentUid()
+    if (!stat.isDirectory() || stat.isSymbolicLink()
+      || (stat.mode & 0o777) !== 0o700 || (uid >= 0 && stat.uid !== uid)) {
+      throw new Error('unusable private directory')
+    }
+    return dir
+  } catch (e) {
+    if (dir) {
+      try { fs.rmSync(dir, { recursive: true, force: true }) } catch (e2) {}
+    }
+    return ''
+  }
 }
 
 function defaultUsageRunner() {
   const agy = whichBinary('agy')
   if (!agy) return null
-  const dir = path.join(os.tmpdir(), 'agent-meters-agy')
-  try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch (e) {}
+  const dir = createPrivateTempDir()
+  if (!dir) return null
   try {
     return execFileSync(agy, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'], {
       cwd: dir,
@@ -960,6 +1042,8 @@ function defaultUsageRunner() {
     })
   } catch (e) {
     return null
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch (e) {}
   }
 }
 
@@ -1194,5 +1278,10 @@ module.exports = {
   limitsFromModelConfigs: limitsFromModelConfigs,
   limitsFromFetchAvailableModels: limitsFromFetchAvailableModels,
   limitsFromCLIUsage: limitsFromCLIUsage,
+  cliMemoPath: cliMemoPath,
+  readCliMemo: readCliMemo,
+  writeCliMemo: writeCliMemo,
+  createPrivateTempDir: createPrivateTempDir,
+  defaultUsageRunner: defaultUsageRunner,
   collectAntigravity: collectAntigravity
 }

@@ -9,11 +9,13 @@ out of the bar.
 ## Layout
 
 - `manifest.json` — plugin id `crueber.agent-meters`, bar-widget entry, settings.
-- `Panel.qml` — bar chips and the unified panel; fetch/cache lifecycle.
+- `Panel.qml` — bar chips and the unified panel; fetch/cache lifecycle; the
+  tabbed settings view (General, Agents, Thresholds, Advanced, About).
 - `ProviderMark.qml` — resolves and themes `marks/<Provider>Mark.qml`.
-- `Model.js` — pure helpers: parsing, window/state computation, merge (including
-  paused/expired stale preservation), OpenRouter cycle history, cache, poll
-  coordination (`canFetch`).
+- `Model.js` — pure helpers: parsing, window/state computation,
+  pace evaluation and locks, merge (including paused/expired stale
+  preservation), OpenRouter cycle history, cache, poll coordination
+  (`canFetch`).
 - `marks/` — monochrome vector marks, each taking `markSize` and `color`
   (`OpenRouterMark`, `OpencodeMark`, `GrokMark`, `CodexMark`, `ClaudeMark`,
   `AntigravityMark`).
@@ -58,6 +60,33 @@ allowance carries its name in `title` (`o3 Weekly`), which maps to a
 `scoped-` key. `CODEX_BASE_ORDER` sorts general session/weekly/review before
 the scoped windows. An API-key sign-in has no plan limits and stays hidden.
 
+## Pace
+
+Dynamic thresholds (`dynamicThresholds`) color each window by pace, the share
+used over the share of its time gone. `Model.pace*` evaluates it;
+`Model.paceText` adds the caption. Every collector reports a window's length as
+`windowMs` (milliseconds; 0 = unknown, at most 400 days) and may report its own
+`readAt`:
+
+- **OpenRouter** key rows from their reset interval (`intervalMs`); the
+  account-wide month from `money.resetInterval` + `money.resetsAt`.
+- **OpenCode** session 5 h, week 7 d, month the calendar month ending at
+  `resetsAt`; Console budgets are monthly and carry `resetsAt` when the route
+  provides it.
+- **Grok** plan: `resetsAt - periodStart` when both are known, else month to
+  reset, day 1 d, otherwise 7 d; Grok Bot is 7 d with the Bot reading's own
+  `readAt`.
+- **Codex** `windowDurationMins * 60_000`; a seat's spend cap is the month to
+  its reset.
+- **Claude** session 5 h, weekly and Fable weekly 7 d, monthly the calendar
+  month to its reset.
+- **Antigravity** session/weekly/daily/monthly have windows; model-config
+  quotas have none.
+
+The usage cache remembers the reading from just before each window's lock point
+as `paceLocks` (`{ provider, key, resetsAt, percent, elapsed }`, at most 96,
+sanitized), so the last `paceLockTimePercent` of a window holds its color.
+
 ## Invariants
 
 1. Never print, cache, renew, or pass a key/token on a command line. Saved
@@ -86,7 +115,10 @@ the scoped windows. An API-key sign-in has no plan limits and stays hidden.
 5. Failed provider reads keep their last good numbers and gain `error`; paused
    or expired reads (*Sign-in expired*, *Limits paused*) keep previous limits
    marked `stale` (`Model.mergeProviders`).
-6. Any text from a file or network goes through `plain()` before display.
+6. Any text from a file or network goes through `plain()` before display;
+   `plain()` also strips C0/C1 control characters (except newline and tab), so
+   labels cannot carry terminal escapes into the `text` IPC. Collector stderr
+   goes through `scrubText()` before it is shown or cached.
 7. `availableProviders` is every available agent in `providerOrder` order;
    `visibleProviders` removes the ones whose `show<Agent>` setting is false
    from `availableProviders`; `panelProviders` lists `visibleProviders` (hidden
@@ -124,6 +156,21 @@ the scoped windows. An API-key sign-in has no plan limits and stays hidden.
    `spawnFetch`. The baseline is used only for the month of
    `money.resetsAt - 1` and the current N; otherwise the account-scoped
    history is averaged.
+12. Dynamic thresholds are all or nothing and on by default: with
+   `dynamicThresholds` every window is colored by pace or none is, and
+   `warnPercent`/`criticalPercent` are then unused. Pace is used ÷ elapsed
+   (the share of the window used over the share of its time gone): warn 100
+   and critical 150 by default (settings 50–400). A limited window and a
+   capped window at 100% are always critical.
+   Below `paceIgnoreUsagePercent` (15, 0–60) nothing is colored, and over the
+   last `paceLockTimePercent` (15, 0–50) the state comes from the remembered
+   pre-lock reading (`held`). `windowMs` (0 = unknown,
+   ≤ 400 days) and `readAt` (> 0) are validated, and a window's own `readAt`
+   wins over the provider's. Locks (`{ provider, key, resetsAt, percent,
+   elapsed }`, at most 96) are recorded after every merge, even in static
+   mode, and persist as top-level `paceLocks` in the usage cache; old caches
+   load with none and `CACHE_VERSION` does not change. Derived
+   `pace`/`paceLocked` are never persisted.
 
 ## Testing
 
@@ -135,6 +182,10 @@ omarchy plugin validate ~/.config/omarchy/plugins/crueber.agent-meters
 omarchy-shell shell rescanPlugins
 omarchy-shell agent-meters text
 ```
+
+`test-model.js` should cover pace evaluation, the gate and hold, lock recording
+and the `paceLocks` cache round-trip; `test-collect.js` should assert each
+provider's `windowMs` and `readAt`.
 
 Cache: `~/.cache/agent-meters/usage.json`; it must contain no key material.
 Logs: `journalctl --user -t omarchy-shell --since "-2 min" | grep -i agent-meters`.

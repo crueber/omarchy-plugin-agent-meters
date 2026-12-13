@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "crueber.agent-meters",
   "name": "Agent Meters",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "author": "Chris Rueber",
   "license": "MIT",
   "homepage": "https://github.com/crueber/omarchy-plugin-agent-meters",
@@ -41,6 +41,11 @@
       "refreshIntervalSec": 300,
       "warnPercent": 70,
       "criticalPercent": 90,
+      "dynamicThresholds": true,
+      "paceWarnPercent": 100,
+      "paceCriticalPercent": 150,
+      "paceIgnoreUsagePercent": 15,
+      "paceLockTimePercent": 15,
       "warningColor": "#f67400",
       "criticalColor": "",
       "nodeCommand": "",
@@ -155,7 +160,7 @@
         "max": 100,
         "step": 5,
         "defaultValue": 70,
-        "description": "Meters turn the warning colour at this percentage."
+        "description": "Static thresholds: meters turn the warning color at this percentage. Used when Color by pace is off."
       },
       {
         "key": "criticalPercent",
@@ -165,21 +170,68 @@
         "max": 100,
         "step": 5,
         "defaultValue": 90,
-        "description": "Meters turn the urgent colour at this percentage."
+        "description": "Static thresholds: meters turn the urgent color at this percentage. Used when Color by pace is off."
+      },
+      {
+        "key": "dynamicThresholds",
+        "type": "boolean",
+        "label": "Color by pace instead of fullness",
+        "defaultValue": true,
+        "description": "Color every window by its pace, the share of the window used divided by the share of its time gone, instead of by how full it is. This is the default; turn it off to color by fullness. All or nothing: when this is on, the two static thresholds above are unused."
+      },
+      {
+        "key": "paceWarnPercent",
+        "type": "integer",
+        "label": "Warning at pace",
+        "min": 50,
+        "max": 400,
+        "step": 5,
+        "defaultValue": 100,
+        "description": "Dynamic thresholds: a window turns the warning color at this pace. 100 is on track to run out exactly when it resets; 200 is twice the pace that would."
+      },
+      {
+        "key": "paceCriticalPercent",
+        "type": "integer",
+        "label": "Critical at pace",
+        "min": 50,
+        "max": 400,
+        "step": 5,
+        "defaultValue": 150,
+        "description": "Dynamic thresholds: a window turns the critical color at this pace. A window that is full or that the source marks as limited is always critical."
+      },
+      {
+        "key": "paceIgnoreUsagePercent",
+        "type": "integer",
+        "label": "Ignore the first (% used)",
+        "min": 0,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 15,
+        "description": "Dynamic thresholds: windows below this share used stay uncolored, so a quick start does not light them up."
+      },
+      {
+        "key": "paceLockTimePercent",
+        "type": "integer",
+        "label": "Hold for the last (% of time)",
+        "min": 0,
+        "max": 50,
+        "step": 1,
+        "defaultValue": 15,
+        "description": "Dynamic thresholds: over the last share of a window's time, the color comes from the reading just before it, so a window does not swing in its final hours."
       },
       {
         "key": "warningColor",
         "type": "string",
-        "label": "Warning colour",
+        "label": "Warning color",
         "defaultValue": "#f67400",
-        "description": "Hex colour; empty keeps the theme foreground."
+        "description": "Hex color; empty keeps the theme foreground."
       },
       {
         "key": "criticalColor",
         "type": "string",
-        "label": "Critical colour",
+        "label": "Critical color",
         "defaultValue": "",
-        "description": "Hex colour; empty uses the theme's urgent colour."
+        "description": "Hex color; empty uses the theme's urgent color."
       },
       {
         "key": "nodeCommand",

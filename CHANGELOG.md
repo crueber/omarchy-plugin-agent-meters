@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.4.0 — 2026-12-13
+
+- **Dynamic thresholds.** The panel's Thresholds tab can now color every window
+  by its pace instead of how full it is: the share of the window used divided
+  by the share of its time gone. A window turns orange at a pace of 100% (on
+  course to run out exactly at its reset) and red at 150%; both are
+  adjustable (50–400). Nothing is colored until 15% of a window is used, and
+  over the last 15% of its time the color holds at the reading from just before
+  that point, so spending what is left at the end neither colors nor clears it;
+  the gate (0–60) and the hold (0–50) are adjustable too. It is all or nothing
+  — `dynamicThresholds`, on by default: either every window is colored by pace
+  or none is — and `warnPercent`/`criticalPercent` still drive the static mode
+  unchanged. New settings: `paceWarnPercent` (default 100),
+  `paceCriticalPercent` (150), `paceIgnoreUsagePercent` (15) and
+  `paceLockTimePercent` (15).
+- **Every window reports its length.** Each collector now sets `windowMs` —
+  5-hour sessions, 7-day weeks, Codex's own window minutes, Grok's plan period,
+  the calendar month up to a monthly reset — and `readAt` where the reading
+  time differs. A Codex seat's spend cap and OpenCode's Console budgets are
+  monthly; Antigravity's model-config quotas carry no window. The cache keeps
+  the window lengths and reading times, and remembers the pre-lock readings
+  (`paceLocks`, at most 96 entries, recorded on every merge). Old caches load
+  with no locks, caches written by 1.4 restore them, and the cache version is
+  unchanged.
+- **The pace is visible.** In dynamic mode the panel caption and the agent
+  tooltip show each window's pace (`pace 140%`, `pace 140% (held)` over the
+  last stretch). OpenRouter stays yellow when it is over the previous cycle or
+  average.
+- **Tabbed settings.** The panel's settings view now has five tabs: **General**
+  (bar style, refresh interval, local activity), **Agents** (show switches and
+  drag order), **Thresholds** (mode, sliders and colors, a live preview),
+  **Advanced** (the OpenRouter management key and account view, optional paths
+  and commands, cache path, clear cache and refresh) and **About** (version,
+  homepage, cache path, license, read status).
+- **Security hardening.** The Antigravity `agy` fallback runs in a unique
+  private `0700` temporary directory that is removed afterwards, and its memo
+  is written atomically with an owner/mode check and never through a symlink.
+  Local JSON reads are capped at 1 MiB; labels are stripped of control
+  characters; collector stderr is scrubbed of key-shaped strings before it is
+  shown or cached; the cache file is written `0600`; `OPENROUTER_API_KEY` and
+  `CODEX_ACCESS_TOKEN` are removed from the collector's environment before any
+  child runs; the credential host allowlist is exactly the five hosts used; a
+  malformed keyring item is an error instead of a silent fallback; pace locks
+  are bounded to 400 days and provider arrays to 32 entries.
+- American English spelling in the README and the panel's display text.
+
 ## 1.3.0 — 2026-12-01
 
 - **Antigravity support.** Added Google Antigravity (IDE, Desktop App and CLI)

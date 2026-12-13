@@ -22,7 +22,7 @@ individual plugins remain available if you prefer one agent per widget.
 - [Order, switches and dragging](#order-switches-and-dragging)
 - [Each agent in detail](#each-agent-in-detail)
 - [How it fetches](#how-it-fetches)
-- [Colours and thresholds](#colours-and-thresholds)
+- [Colors and thresholds](#colors-and-thresholds)
 - [Install](#install)
 - [Use](#use)
 - [Settings](#settings)
@@ -32,7 +32,7 @@ individual plugins remain available if you prefer one agent per widget.
 - [Predecessors](#predecessors)
 - [Development](#development)
 - [Marketplace facts](#marketplace-facts)
-- [Licence](#licence)
+- [License](#license)
 
 ## What you get
 
@@ -49,7 +49,7 @@ Every agent gets:
 
 - its mark drawn as a monochrome QML vector, so it follows the theme foreground
   and stays crisp at bar sizes;
-- one meter per limit window, coloured by that window's own state;
+- one meter per limit window, colored by that window's own state;
 - a panel section with percentages, meters, reset countdowns and clocks;
 - an optional local-activity line (today, or this week for Grok);
 - a row in the panel's settings with a show switch, and a drag handle in the
@@ -76,7 +76,7 @@ says. The bar only draws the agents that pass:
 - **Codex** — appears when Codex CLI is signed in to a plan with rate limits.
   An API-key sign-in has no plan limits and stays out of the bar.
 - **Claude** — appears when Claude Code has a plan or limits. An expired
-  sign-in still appears, labelled *Sign-in expired*, with the collector's hint
+  sign-in still appears, labeled *Sign-in expired*, with the collector's hint
   to run `claude auth login`.
 - **Antigravity** — appears when Google Antigravity (IDE, Desktop App or CLI)
   is running or has a saved OAuth sign-in on this machine.
@@ -132,11 +132,11 @@ run completions, but they **can create and delete your API keys**, so the
 widget treats one as a credential, not a setting.
 
 From the panel: open Agent Meters, click the gear, and set the key there (the
-OpenRouter block in the panel's settings view). The field is masked (the eye
-button reveals it), Enter or the check button stores it, Esc cancels. The
-status then says *Management key: set (Secret Service)* or *set (file)*, and a
-trash button removes it. The key never goes into the widget's settings; it is
-handed to the helper below on stdin and the field is cleared.
+OpenRouter block on the settings view's Advanced tab). The field is masked
+(the eye button reveals it), Enter or the check button stores it, Esc cancels.
+The status then says *Management key: set (Secret Service)* or *set (file)*,
+and a trash button removes it. The key never goes into the widget's settings;
+it is handed to the helper below on stdin and the field is cleared.
 
 The same thing from a terminal:
 
@@ -208,7 +208,7 @@ used at all. The collector reads `GET /api/v1/keys` (enabled, unexpired keys,
   last good numbers with the error and **does not fall back to the inference
   key**; fix or remove the management key.
 
-The panel's settings view shows *Management key: set (Secret
+The Advanced tab shows *Management key: set (Secret
 Service | file | env)* or *not set*. The key button sets or changes it (a
 masked field; Esc cancels) and the trash button removes it; the key is never
 shown again and is not a setting. When the key comes from
@@ -229,7 +229,7 @@ to `opencode api --standalone GET /api/experimental/usage/limits` — a private
 server that exits with the request — and only talks to the shared service if
 `opencode service status` confirms it is already running.
 
-The widget shows the 5-hour session, weekly and monthly windows (honouring
+The widget shows the 5-hour session, weekly and monthly windows (honoring
 `rate-limited` status), any Console budgets, and today's prompts/tokens from
 the local OpenCode record or `opencode.db`.
 
@@ -346,9 +346,13 @@ Claude and Codex collectors are invoked from the login-shell PATH. Set
 `nodeCommand`, `opencodeCommand`, `codexCommand` or `claudeCommand` if your
 shell needs an absolute path.
 
-## Colours and thresholds
+## Colors and thresholds
 
-Each meter follows its own window:
+Each meter follows its own window. The panel's **Thresholds** tab colors every
+window one of two ways — all by how full they are, or all by their pace, never
+a mix.
+
+**How full they are** (static, `dynamicThresholds` off):
 
 1. **Red / urgent** — at or above `criticalPercent` (default 90), or a window
    the source marks as limited.
@@ -358,8 +362,34 @@ Each meter follows its own window:
    average).
 4. **Foreground** — everything else.
 
-`warningColor` and `criticalColor` override the theme; empty values keep the
-theme foreground and urgent colour. Agent marks are always the theme
+**Their pace** (dynamic, the default): pace is the share of a window
+used divided by the share of its time gone. At 100% the window runs out
+exactly when it resets; 40% used two days into a week is a pace of 140%.
+
+1. **Red / urgent** — a capped window at 100%, one the source marks as
+   limited, or a pace at or above `paceCriticalPercent` (default 150).
+2. **Orange** — a pace at or above `paceWarnPercent` (default 100).
+3. **Foreground** — until `paceIgnoreUsagePercent` (default 15) of the window
+   is used, so a quick start doesn't light it up, and for a window whose length
+   or reset time is unknown, which stays uncolored.
+4. Over the last `paceLockTimePercent` (default 15) of a window's time — the
+   last 45 minutes of a 5-hour session, the last 25.2 hours of a week — the
+   color holds at the reading from just before that point, so spending what is
+   left at the end neither colors nor clears it.
+5. **Yellow** — OpenRouter, as above. Its month (spend against the average) is
+   paced over the calendar month, and a key limit over its own reset period.
+
+Every window's length comes from its source: 5-hour sessions, 7-day weeks,
+Codex's own window minutes, Grok's period start and end, and the calendar month
+up to a monthly reset. A Codex seat's spend cap and OpenCode's console budgets
+are monthly; Antigravity quotas read from its model list carry no window, so
+they stay uncolored unless full. The panel's caption and the
+agent tooltip show each window's pace (`pace 140%`, `pace 140% (held)` over the
+last stretch).
+
+Both pace thresholds are adjustable (50–400), as are the 15% usage gate and the
+15% hold. `warningColor` and `criticalColor` override the theme; empty values
+keep the theme foreground and urgent color. Agent marks are always the theme
 foreground.
 
 ## Install
@@ -418,8 +448,8 @@ No elevated privileges, no extra services and no daemon of its own.
 - **Left click** — open or close the panel.
 - **Middle click** — refresh every agent now.
 - **Right click** — open this plugin's page, or run `onRightClick` if set.
-- **Gear** — open the panel's settings (agent switches, OpenRouter management
-  key, account-view numbers); the back arrow returns to the agents.
+- **Gear** — open the panel's settings (General, Agents, Thresholds, Advanced,
+  About); the back arrow returns to the agents.
 - **`r`** — refresh while the panel is open.
 - **Escape** — close the panel (in settings, go back first).
 - **Drag the `⠿` grip** — reorder agents.
@@ -447,11 +477,20 @@ omarchy bar set crueber.agent-meters barStyle text
 omarchy bar set crueber.agent-meters showCodex false --json
 ```
 
-The panel's settings view (the gear in the panel) covers the per-agent
-switches, the OpenRouter management key, and the two OpenRouter account-view
-settings, `openrouterKeyRows` and `openrouterAverageMonths`, as steppers. It
-writes the same `show<Agent>` and OpenRouter keys to `shell.json`, so the
-panel and the widget settings UI never drift.
+The panel's settings view (the gear in the panel) has five tabs:
+
+| Tab | What it holds |
+| --- | --- |
+| **General** | Bar style (Bars, Text, Marks), the refresh interval, the local-activity line |
+| **Agents** | Every detected agent with its show switch (bar order is changed by dragging an agent's row in the main list) |
+| **Thresholds** | The mode (How full they are / Their pace); the warning/critical sliders in static mode, or the pace sliders in dynamic mode; the warning and critical colors; a live preview |
+| **Advanced** | The OpenRouter management key and account view (`openrouterKeyRows`, `openrouterAverageMonths`), the optional paths and commands (Grok home, Grok Bot cache, Antigravity home, OpenCode auth file, Node, OpenCode, Codex, Claude), and a cache row (path, clear cache, refresh) |
+| **About** | Plugin name and version, homepage, cache path, license and the read-status line |
+
+The tabs' controls write the same keys to `shell.json` — `barStyle`,
+`refreshIntervalSec`, `showActivity`, `show<Agent>`, `providerOrder`, the
+threshold and color keys, and the OpenRouter account view — so the panel and
+the widget settings UI never drift.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -467,7 +506,7 @@ panel and the widget settings UI never drift.
 | `warnPercent` | `70` | Warning threshold |
 | `criticalPercent` | `90` | Critical threshold |
 | `warningColor` | `#f67400` | Empty keeps the theme foreground |
-| `criticalColor` | `""` | Empty uses the theme urgent colour |
+| `criticalColor` | `""` | Empty uses the theme urgent color |
 | `nodeCommand` | `""` | Optional path to `node` |
 | `authFile` | `""` | Optional OpenCode 1 auth file for the OpenRouter key |
 | `grokHome` | `""` | Optional Grok home; default `$GROK_HOME` or `~/.grok` |
@@ -481,17 +520,26 @@ panel and the widget settings UI never drift.
 | `openrouterAverageMonths` | `2` | Management key only: months the usage meter averages (0–12; 0 = dollars only, no analytics request) |
 | `onRightClick` | `""` | Optional shell command for right click |
 
-The per-agent switches in the panel's settings view are the same
-`show<Agent>` keys, written with `--json` so `shell.json` stores real
-booleans.
+The dynamic-threshold keys are:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `dynamicThresholds` | `true` | Color every window by its pace instead of how full it is ([Colors and thresholds](#colors-and-thresholds)); turn it off for fullness |
+| `paceWarnPercent` | `100` | Pace that turns a window orange (50–400) |
+| `paceCriticalPercent` | `150` | Pace that turns a window red / urgent (50–400) |
+| `paceIgnoreUsagePercent` | `15` | Share of a window used before pace can color it (0–60) |
+| `paceLockTimePercent` | `15` | Last share of a window's time over which the color holds (0–50) |
+
+The Agents tab's switches are the same `show<Agent>` keys, written with
+`--json` so `shell.json` stores real booleans.
 
 The OpenRouter management key is **not** a setting and never goes into
-`shell.json`; set it from the panel's settings view or with
+`shell.json`; set it from the Advanced tab or with
 `scripts/set-management-key.sh` (see [OpenRouter management
-key](#openrouter-management-key)). The account-view steppers write
-`openrouterKeyRows` and `openrouterAverageMonths`; changing the first redraws
-immediately, and changing the second redraws from the observed months at once
-and asks analytics for the new window on the next allowed refresh.
+key](#openrouter-management-key)). The Advanced tab's account-view steppers
+write `openrouterKeyRows` and `openrouterAverageMonths`; changing the first
+redraws immediately, and changing the second redraws from the observed months
+at once and asks analytics for the new window on the next allowed refresh.
 
 ## Privacy and security
 
@@ -516,24 +564,30 @@ and asks analytics for the new window on the next allowed refresh.
   `antigravity-oauth-token` / `oauth_creds.json`), and Omarchy's usage records.
 - **Network reads by this plugin:** every authenticated HTTPS request is
   checked against a fixed exact-host allowlist (`openrouter.ai`,
-  `api.anthropic.com`, `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
-  `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`) and
-  refused for any other host. Saved agent sign-ins are strictly read-only and
-  are never renewed. Claude's OAuth probe and Codex's fallback app-server RPC
-  are performed by Omarchy's own collectors.
-- **Cache:** `~/.cache/agent-meters/usage.json` in a mode-`0700` directory. It
-  holds displayed numbers, reset times, the masked OpenRouter key label, and
-  the OpenRouter cycle history and analytics average. With a management key it
-  also holds the per-key rows (key names, spend, limits). No prompts,
-  responses, session text, tokens, keys or account identity. Delete it at any
-  time.
-- **Untrusted text:** every string from a file or network is neutralised before
-  display, percentages are clamped to 0–100, and response sizes are bounded.
+  `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
+  `daily-cloudcode-pa.googleapis.com`) and refused for any other host. Saved
+  agent sign-ins are strictly read-only and are never renewed. Claude's OAuth
+  probe and Codex's fallback app-server RPC are performed by Omarchy's own
+  collectors.
+- **Cache:** `~/.cache/agent-meters/usage.json` in a mode-`0700` directory,
+  written `0600`. It holds displayed numbers, reset times, window lengths and
+  reading times, the pre-lock pace readings, the masked OpenRouter key label,
+  and the OpenRouter cycle history and analytics average. With a management
+  key it also holds the per-key rows (key names, spend, limits). No prompts,
+  responses, session text, tokens or keys. The only identity it holds is the
+  OpenCode workspace name shown as that agent's tier (and, with a management
+  key, the listed OpenRouter key names). Delete it at any time.
+- **Untrusted text:** every string from a file or network is neutralized before
+  display (markup and control characters are stripped, and collector stderr is
+  scrubbed of key-shaped strings), percentages are clamped to 0–100, and
+  response sizes are bounded.
 - The plugin writes nothing outside
   `~/.config/omarchy/plugins/crueber.agent-meters/` and
   `~/.cache/agent-meters/`; bar layout and settings live in `shell.json`,
-  managed by Omarchy. Only the helper you run yourself writes the management
-  key (to the Secret Service or `~/.local/share/agent-meters/`).
+  managed by Omarchy. The Antigravity fallback runs `agy` in a private,
+  per-run temporary directory under `$TMPDIR` and removes it afterwards. Only
+  the helper you run yourself writes the management key (to the Secret Service
+  or `~/.local/share/agent-meters/`).
 
 See `SECURITY.md` for reporting and the full data-flow notes.
 
@@ -696,10 +750,10 @@ This repository ships one installer and no screenshot or demo-capture script.
   `secret-tool store|clear` and writes nothing but
   `~/.local/share/agent-meters/openrouter-management-key`.
 - **Network.** Only the fixed HTTPS allowlist (`openrouter.ai`,
-  `api.anthropic.com`, `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
-  `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`), always
-  with credentials only in an HTTPS `Authorization` header, plus loopback
-  `127.0.0.1` Connect-RPC to a running local Antigravity `language_server`.
+  `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
+  `daily-cloudcode-pa.googleapis.com`), always with credentials only in an
+  HTTPS `Authorization` header, plus loopback `127.0.0.1` Connect-RPC to a
+  running local Antigravity `language_server`.
 - **Previews.** `preview.png` and `screenshots/bar.png` are composed offline
   from a synthetic fixture. No real key, account, workspace, spend, credits or
   usage appears. There is no demo or capture script to run, and therefore no
@@ -709,20 +763,20 @@ This repository ships one installer and no screenshot or demo-capture script.
 
 - **Plugin id:** `crueber.agent-meters`
 - **Name:** Agent Meters
-- **Version:** 1.3.0
+- **Version:** 1.4.0
 - **Kind:** `bar-widget` (`Panel.qml`)
 - **Category:** AI
 - **Aliases:** `agent-meters`, `agents`, `ai-agents`, `openrouter`, `opencode`,
   `grok`, `codex`, `claude`, `antigravity`
 - **Default section:** `right`
 - **IPC target:** `agent-meters`
-- **Licence:** MIT
+- **License:** MIT
 - **Source:** https://github.com/crueber/omarchy-plugin-agent-meters
 - **Preview:** `preview.png` (bar and panel) and `screenshots/bar.png`
 - **Validation:** `./scripts/validate.sh` and `omarchy plugin validate`
 - **Install / remove:** standard `omarchy plugin add` / `omarchy plugin remove`
 
-## Licence
+## License
 
 MIT. Claude and Anthropic are trademarks of Anthropic; Codex and OpenAI are
 trademarks of OpenAI; Grok and xAI are trademarks of their respective owner;

@@ -1,2 +1,5 @@
 *.bak
 .DS_Store
+usage.json
+*.log
+node_modules/

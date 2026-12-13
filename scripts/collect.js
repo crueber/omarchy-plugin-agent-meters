@@ -27,20 +27,21 @@ const MAX_HTTP_REQUEST_BODY = 16 * 1024
 const HTTP_TIMEOUT_MS = 15000
 const EXEC_TIMEOUT_MS = 25000
 const MAX_EXEC_BUFFER = 8 * 1024 * 1024
-const COLLECTOR_USER_AGENT = 'omarchy-agent-meters/1.3'
+const MAX_LOCAL_JSON = 1024 * 1024
+const COLLECTOR_USER_AGENT = 'omarchy-agent-meters/1.4'
 const DIRECT_EXPIRY_MARGIN_MS = 60000
 
 // The only hosts that may receive an agent's saved sign-in or key: exact host
 // match, HTTPS, default port, no user info. Enforced on every HTTPS request
 // carrying an Authorization header, so a server address read from a file
 // (such as OpenCode's console server) can never carry a token anywhere else.
+// Exactly the hosts a request below sends a token to; do not add one that only
+// looks plausible.
 const USAGE_HOSTS = new Set([
   'openrouter.ai',
-  'api.anthropic.com',
   'chatgpt.com',
   'cli-chat-proxy.grok.com',
   'opencode.ai',
-  'cloudcode-pa.googleapis.com',
   'daily-cloudcode-pa.googleapis.com'
 ])
 
@@ -84,6 +85,15 @@ function nonEmpty(value) {
   return typeof value === 'string' && value !== '' ? value : ''
 }
 
+// Both keys are read once, here, and removed from this process's environment
+// before any child is spawned (opencode, secret-tool, the Omarchy collectors,
+// sqlite3, ps, agy), so none of them inherits a token. The same rule already
+// applies to OPENROUTER_MANAGEMENT_KEY below.
+const inferenceKeyFromEnv = nonEmpty(process.env.OPENROUTER_API_KEY).trim()
+delete process.env.OPENROUTER_API_KEY
+const codexTokenFromEnv = nonEmpty(process.env.CODEX_ACCESS_TOKEN)
+delete process.env.CODEX_ACCESS_TOKEN
+
 function jwtExpiryMs(token) {
   if (typeof token !== 'string') return 0
   const parts = token.split('.')
@@ -120,9 +130,13 @@ function clamp(value, low, high) {
   return Math.min(high, Math.max(low, value))
 }
 
+// C0/C1 controls other than tab and newline: a label from a file or an API must
+// not carry terminal escapes (CSI, OSC, BEL …) into the panel.
+const CONTROL_CHARS = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g
+
 function text(value, max) {
   if (typeof value !== 'string') return ''
-  return value.slice(0, max || 200)
+  return value.replace(CONTROL_CHARS, ' ').slice(0, max || 200)
 }
 
 function plain(value, max) {
@@ -136,6 +150,50 @@ function dateMs(value) {
   return Number.isFinite(parsed) ? parsed : 0
 }
 
+// ----------------------------------------------------------- window lengths
+//
+// Every limit and budget carries the length of its window (`windowMs`, ms) so
+// the panel can compare used % with the time gone (dynamic thresholds). 0 means
+// the source names no length. This file stays standalone: nothing is imported
+// from Model.js.
+
+const DAY_MS = 86400000
+const HOUR_MS = 3600000
+const SESSION_MS = 5 * HOUR_MS
+const WEEK_MS = 7 * DAY_MS
+const MONTH_FALLBACK_MS = 30 * DAY_MS
+const MAX_WINDOW_MS = 400 * DAY_MS
+
+// A window length worth carrying: finite, positive, at most 400 days; else 0.
+function windowLength(value) {
+  const n = number(value)
+  if (n === null || n <= 0 || n > MAX_WINDOW_MS) return 0
+  return Math.round(n)
+}
+
+// The month ending at `resetsAt`: the same moment one calendar month earlier
+// (UTC), the day clamped to the shorter month. 30 days when it is unknown.
+function monthMs(endingAt) {
+  const end = number(endingAt)
+  if (end === null || end <= 0) return MONTH_FALLBACK_MS
+  const d = new Date(end)
+  const month = d.getUTCMonth()
+  const lastDay = new Date(Date.UTC(d.getUTCFullYear(), month, 0)).getUTCDate()
+  const start = Date.UTC(d.getUTCFullYear(), month - 1, Math.min(d.getUTCDate(), lastDay),
+    d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
+  const span = end - start
+  return span > 0 ? windowLength(span) : MONTH_FALLBACK_MS
+}
+
+// A reset interval's length ("monthly", "weekly", "daily", …); 0 when unknown.
+function intervalMs(interval, resetsAt) {
+  const value = String(interval || '').toLowerCase()
+  if (value.indexOf('month') >= 0) return monthMs(resetsAt)
+  if (value.indexOf('week') >= 0) return WEEK_MS
+  if (value.indexOf('day') >= 0 || value.indexOf('daily') >= 0) return DAY_MS
+  return 0
+}
+
 function stateHome() {
   const xdg = process.env.XDG_STATE_HOME || ''
   if (xdg) return xdg
@@ -143,17 +201,9 @@ function stateHome() {
   return home ? path.join(home, '.local/state') : ''
 }
 
-function readJson(file) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch (e) {
-    return null
-  }
-}
-
 function usageRecord(id) {
   const home = stateHome()
-  return home ? readJson(path.join(home, 'omarchy/agents/usage', id + '.json')) : null
+  return home ? readJsonBounded(path.join(home, 'omarchy/agents/usage', id + '.json'), MAX_LOCAL_JSON) : null
 }
 
 function runJson(command, args) {
@@ -188,6 +238,20 @@ function activityOf(record) {
 
 // ------------------------------------------------------------------- Claude
 
+// A limit's own window length: the four known keys first, then the window a
+// scoped allowance names in its label ("Fable Weekly"). A flat bucket that
+// names no window carries no length.
+function claudeWindowMs(key, label, resetsAt) {
+  if (key === 'session') return SESSION_MS
+  if (key === 'weekly') return WEEK_MS
+  if (key === 'monthly') return monthMs(resetsAt)
+  const lower = String(label || '').toLowerCase()
+  if (lower.indexOf('session') >= 0 || lower.indexOf('5-hour') >= 0) return SESSION_MS
+  if (lower.indexOf('week') >= 0) return WEEK_MS
+  if (lower.indexOf('month') >= 0) return monthMs(resetsAt)
+  return 0
+}
+
 function claudeLimit(entry, scale) {
   const label = plain(entry && entry.label, 80)
   const lower = label.toLowerCase()
@@ -213,7 +277,16 @@ function claudeLimit(entry, scale) {
     short = '1m'
     detail = label || 'Monthly'
   }
-  return { key: key, label: detail, short: short, detail: detail, percent: percent, resetsAt: resetsAt, stale: entry && entry.stale === true }
+  return {
+    key: key,
+    label: detail,
+    short: short,
+    detail: detail,
+    percent: percent,
+    resetsAt: resetsAt,
+    stale: entry && entry.stale === true,
+    windowMs: windowLength(claudeWindowMs(key, label, resetsAt))
+  }
 }
 
 const CLAUDE_ORDER = { session: 0, weekly: 1, fable: 2, monthly: 3, other: 4 }
@@ -341,7 +414,7 @@ function codexCredentialStore(homeDir) {
 }
 
 function codexApiKeyLogin(auth) {
-  if (nonEmpty(process.env.CODEX_ACCESS_TOKEN)) return false
+  if (codexTokenFromEnv !== '') return false
   if (!auth || typeof auth !== 'object') return false
   if (auth.auth_mode !== undefined && auth.auth_mode !== null) {
     return auth.auth_mode === 'apikey'
@@ -350,7 +423,7 @@ function codexApiKeyLogin(auth) {
 }
 
 function codexDirectCredentials(now) {
-  if (nonEmpty(process.env.CODEX_ACCESS_TOKEN)) return null
+  if (codexTokenFromEnv !== '') return null
   const homeDir = codexHome()
   if (!homeDir || codexCredentialStore(homeDir) !== 'file') return null
   const auth = readJsonBounded(path.join(homeDir, 'auth.json'), MAX_BODY)
@@ -431,7 +504,13 @@ function codexLimitWindow(window) {
   else if (mins !== 0) label = (mins === Math.round(mins) ? String(Math.round(mins)) : String(mins)) + 'm window'
   const reset = number(window.resetsAt) || 0
   return {
-    limit: { label: label, percent: clamp(used, 0, 100), resetsAt: reset > 0 ? Math.round(reset * 1000) : 0, title: '' },
+    limit: {
+      label: label,
+      percent: clamp(used, 0, 100),
+      resetsAt: reset > 0 ? Math.round(reset * 1000) : 0,
+      title: '',
+      windowMs: mins > 0 ? windowLength(mins * 60000) : 0
+    },
     minutes: mins
   }
 }
@@ -475,11 +554,14 @@ function codexSpendLimit(snapshot) {
   else if (remaining !== null) share = 1 - remaining / 100
   else return null
   const reset = number(snapshot.resetsAt) || 0
+  // The cap names no period; a seat's spend is billed monthly, so the month to its reset.
+  const resetsAt = reset > 0 ? Math.round(reset * 1000) : 0
   return {
     label: 'Spend limit',
     percent: clamp(share, 0, 1) * 100,
-    resetsAt: reset > 0 ? Math.round(reset * 1000) : 0,
-    title: 'Spend limit'
+    resetsAt: resetsAt,
+    title: 'Spend limit',
+    windowMs: resetsAt > 0 ? monthMs(resetsAt) : 0
   }
 }
 
@@ -523,7 +605,8 @@ function codexLimit(entry, scale) {
     detail: detail,
     percent: clamp((number(entry && entry.percent) || 0) * scale, 0, 100),
     resetsAt: dateMs(entry && entry.resetsAt),
-    stale: entry && entry.stale === true
+    stale: entry && entry.stale === true,
+    windowMs: windowLength(entry && entry.windowMs)
   }
 }
 
@@ -629,7 +712,6 @@ async function collectCodex() {
 
 const GROK_BILLING_ENDPOINT = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits'
 const GROK_ISSUER_PREFIX = 'https://auth.x.ai'
-const DAY_MS = 86400000
 
 function grokPeriod(periodType) {
   const value = String(periodType || '').toUpperCase()
@@ -691,6 +773,18 @@ async function fetchGrokDirect(grokHome, clientVersion, now) {
   return res.doc
 }
 
+// The plan pool's length: its own start to its end when the snapshot has both,
+// else the period type's (month to the reset, a day, a week).
+function grokPeriodMs(periodType, periodStart, resetsAt) {
+  const start = number(periodStart) || 0
+  const end = number(resetsAt) || 0
+  if (start > 0 && end > start) return windowLength(end - start)
+  const value = String(periodType || '').toUpperCase()
+  if (value.indexOf('MONTH') >= 0) return monthMs(end)
+  if (value.indexOf('DAY') >= 0) return DAY_MS
+  return WEEK_MS
+}
+
 function grokBotLimit(bot, now) {
   const expired = (number(bot.expiresAt) || 0) > 0 && now > number(bot.expiresAt)
   const elapsed = (number(bot.resetsAt) || 0) > 0 && now >= number(bot.resetsAt)
@@ -701,7 +795,10 @@ function grokBotLimit(bot, now) {
     detail: 'Grok Bot weekly',
     percent: clamp(number(bot.percent) || 0, 0, 100),
     resetsAt: dateMs(bot.resetsAt),
-    stale: expired || elapsed
+    stale: expired || elapsed,
+    // The Bot reading's own time, not the CLI snapshot's: its weekly pool.
+    windowMs: WEEK_MS,
+    readAt: dateMs(bot.readAt)
   }
 }
 
@@ -760,14 +857,16 @@ async function collectGrok() {
       provider.status = plain(record.usageStatusText, 120)
       provider.limits = record.limits.map(function(entry) {
         const label = plain(entry.label, 60)
+        const bot = label.toLowerCase().indexOf('bot') >= 0
         return {
-          key: label.toLowerCase().indexOf('bot') >= 0 ? 'bot' : 'weekly',
+          key: bot ? 'bot' : 'weekly',
           label: label || 'Weekly',
           short: 'wk',
           detail: label || 'Weekly limit',
           percent: clamp((number(entry.percent) || 0) * ((number(entry.percent) || 0) <= 1 ? 100 : 1), 0, 100),
           resetsAt: dateMs(entry.resetsAt),
-          stale: record.limitsStale === true
+          stale: record.limitsStale === true,
+          windowMs: bot ? WEEK_MS : grokPeriodMs('', 0, dateMs(entry.resetsAt))
         }
       })
       provider.activity = activityOf(record)
@@ -787,7 +886,8 @@ async function collectGrok() {
       detail: period.detail,
       percent: clamp(number(weekly.usedPercent) || 0, 0, 100),
       resetsAt: dateMs(weekly.resetsAt),
-      stale: weekly.expired === true
+      stale: weekly.expired === true,
+      windowMs: grokPeriodMs(weekly.periodType, weekly.periodStart, dateMs(weekly.resetsAt))
     })
   }
   if (botReading && number(botReading.percent) !== null) {
@@ -1003,6 +1103,14 @@ function opencodeData(command) {
   return { data: doc }
 }
 
+// A window's length for dynamic thresholds: a rolling 5 h, 7 d, or the month
+// to its reset.
+function opencodeWindowMs(key, resetsAt) {
+  if (key === 'session') return SESSION_MS
+  if (key === 'weekly') return WEEK_MS
+  return monthMs(resetsAt)
+}
+
 function applyOpencodeData(data, provider, record) {
   const workspace = data.workspace && typeof data.workspace === 'object' ? data.workspace : null
   provider.tier = workspace ? plain(workspace.name, 60) : ''
@@ -1018,15 +1126,17 @@ function applyOpencodeData(data, provider, record) {
     const entry = go[window.field]
     const percent = entry ? number(entry.percent) : null
     if (percent === null) return
+    const reset = dateMs(entry.resetsAt)
     provider.limits.push({
       key: window.key,
       label: window.label,
       short: window.short,
       detail: window.detail,
       percent: clamp(percent, 0, 100),
-      resetsAt: dateMs(entry.resetsAt),
+      resetsAt: reset,
       stale: false,
-      limited: entry.limited === true
+      limited: entry.limited === true,
+      windowMs: windowLength(opencodeWindowMs(window.key, reset))
     })
   })
 
@@ -1037,12 +1147,15 @@ function applyOpencodeData(data, provider, record) {
       .map(function(entry) {
         const limit = number(entry.limit) || 0
         const spent = number(entry.spent) || 0
+        const reset = dateMs(entry.resetsAt)
         return {
           id: plain(entry.name || entry.id, 60),
           limit: limit,
           spent: spent,
           percent: limit > 0 ? clamp(spent / limit * 100, 0, 100) : 0,
-          resetsAt: dateMs(entry.resetsAt)
+          resetsAt: reset,
+          // Console budgets are monthly; the route gives a reset when it has one.
+          windowMs: reset > 0 ? monthMs(reset) : 0
         }
       })
   }
@@ -1173,7 +1286,7 @@ function authFile() {
 
 function keyFromFile(file) {
   if (!file) return ''
-  const doc = readJson(file)
+  const doc = readJsonBounded(file, MAX_LOCAL_JSON)
   const entry = doc && doc.openrouter && typeof doc.openrouter === 'object' ? doc.openrouter : null
   if (!entry) return ''
   if (typeof entry.key === 'string') return entry.key.trim()
@@ -1213,8 +1326,7 @@ function keyFromOpenCodeExport() {
 }
 
 function resolveOpenRouterKey() {
-  const env = String(process.env.OPENROUTER_API_KEY || '').trim()
-  if (env !== '') return env
+  if (inferenceKeyFromEnv !== '') return inferenceKeyFromEnv
   const explicit = argValue('--auth-file') || process.env.OPENROUTER_AUTH_FILE || ''
   if (explicit !== '') return keyFromFile(explicit)
   return keyFromFile(authFile()) || keyFromOpenCodeExport()
@@ -1292,10 +1404,15 @@ function readManagementKeyFile(file) {
   }
 }
 
+const SECRET_INVALID_MESSAGE =
+  'The Secret Service item for the management key does not hold a valid management key; store it again with scripts/set-management-key.sh.'
+
 // `secret-tool lookup` prints the secret on stdout; only the lookup
 // attributes are on its command line. Missing secret-tool, no Secret Service,
-// or no item all mean "not set" (secret-tool exits non-zero). Only a timeout
-// is "unreadable": the keyring exists but did not answer.
+// or no item all mean "not set" (secret-tool exits non-zero). A lookup that
+// answers with something that is not a key is different: the item exists but is
+// malformed. Only a timeout is "unreadable": the keyring exists but did not
+// answer.
 function secretToolLookup() {
   let out
   try {
@@ -1314,7 +1431,7 @@ function secretToolLookup() {
   }
   const key = normalizeManagementKey(out)
   out = ''
-  return key ? { key: key } : { none: true }
+  return key ? { key: key } : { invalid: true }
 }
 
 // { key, source } | { error, source } | { none: true }
@@ -1326,6 +1443,9 @@ function resolveManagementKey() {
   const file = readManagementKeyFile(managementKeyFile())
   if (file.key) return { key: file.key, source: 'file' }
   if (file.error) return { error: file.error, source: 'file' }
+  // An item that exists but is not a key is configured and broken: report it
+  // rather than treating it as "no management key" and using the inference key.
+  if (secret.invalid) return { error: SECRET_INVALID_MESSAGE, source: 'secret-service' }
   if (secret.error) return { error: secret.error, source: 'secret-service' }
   return { none: true }
 }
@@ -1645,7 +1765,8 @@ function keyRows(keys, now) {
     const limit = number(k.limit)
     if (limit === null || !(limit > 0)) {
       rows.push({ monthly: monthly, index: index, limit: {
-        key: id, label: name, short: 'key', detail: name, percent: 0, resetsAt: 0, stale: false, amount: monthly, limited: false
+        key: id, label: name, short: 'key', detail: name, percent: 0, resetsAt: 0, stale: false,
+        amount: monthly, limited: false, windowMs: 0
       } })
       return
     }
@@ -1658,16 +1779,18 @@ function keyRows(keys, now) {
       const field = reset === 'daily' ? 'usage_daily' : reset === 'weekly' ? 'usage_weekly' : reset === 'monthly' ? 'usage_monthly' : 'usage'
       used = number(k[field]) || 0
     }
+    const resetsAt = nextReset(reset, now)
     rows.push({ monthly: monthly, index: index, limit: {
       key: id,
       label: name,
       short: 'key',
       detail: name,
       percent: clamp(used / limit * 100, 0, 100),
-      resetsAt: nextReset(reset, now),
+      resetsAt: resetsAt,
       stale: false,
       amount: null,
-      limited: remaining !== null && remaining <= 0
+      limited: remaining !== null && remaining <= 0,
+      windowMs: intervalMs(reset, resetsAt)
     } })
   })
   rows.sort(function(a, b) { return a.monthly !== b.monthly ? b.monthly - a.monthly : a.index - b.index })
@@ -1866,7 +1989,7 @@ async function collectAccount(key, source, provider, options) {
   const limits = []
   if (credits) {
     // Credits left only: purchases and usage are lifetime totals, not shown.
-    limits.push({ key: 'credits', label: 'Credits', short: 'cr', detail: 'Credits', percent: 0, resetsAt: 0, stale: false, amount: credits.remaining, limited: false })
+    limits.push({ key: 'credits', label: 'Credits', short: 'cr', detail: 'Credits', percent: 0, resetsAt: 0, stale: false, amount: credits.remaining, limited: false, windowMs: 0 })
   }
   keyRows(enabled, now).forEach(function(row) { limits.push(row) })
 
@@ -1962,12 +2085,35 @@ async function collectOpenRouter() {
 
 // --------------------------------------------------------------------- main
 
-function collectAntigravityProvider() {
-  return antigravityHelper.collectAntigravity({
+// --------------------------------------------------------------- Antigravity
+
+// A classified bucket's length: "session", "weekly", "daily", "monthly", alone
+// or after a group key ("gemini-pro-session"). A per-model or model-config
+// quota names no window and keeps none.
+function antigravityWindowMs(key, resetsAt) {
+  const value = String(key || '').toLowerCase()
+  if (value === 'session' || value.endsWith('-session')) return SESSION_MS
+  if (value === 'weekly' || value.endsWith('-weekly')) return WEEK_MS
+  if (value === 'daily' || value.endsWith('-daily')) return DAY_MS
+  if (value === 'monthly' || value.endsWith('-monthly')) return monthMs(resetsAt)
+  return 0
+}
+
+async function collectAntigravityProvider() {
+  const provider = await antigravityHelper.collectAntigravity({
     antigravityHome: argValue('--antigravity-home'),
     now: nowMs(),
     httpsRequest: httpsRequest
   })
+  const limits = provider && Array.isArray(provider.limits) ? provider.limits : []
+  for (const limit of limits) {
+    if (!limit || typeof limit !== 'object') continue
+    // antigravity.js names the bucket in `key`, so the length follows from it.
+    if (number(limit.windowMs) === null) {
+      limit.windowMs = windowLength(antigravityWindowMs(limit.key, dateMs(limit.resetsAt)))
+    }
+  }
+  return provider
 }
 
 async function main() {
@@ -2002,6 +2148,9 @@ if (require.main === module) {
     USAGE_HOSTS: USAGE_HOSTS,
     isAllowedUsageHost: isAllowedUsageHost,
     httpsRequest: httpsRequest,
+    readJsonBounded: readJsonBounded,
+    text: text,
+    plain: plain,
     jwtExpiryMs: jwtExpiryMs,
     headerSafe: headerSafe,
     codexPlanName: codexPlanName,
@@ -2017,6 +2166,9 @@ if (require.main === module) {
     nextWeeklyReset: nextWeeklyReset,
     nextMonthlyReset: nextMonthlyReset,
     nextReset: nextReset,
+    monthMs: monthMs,
+    intervalMs: intervalMs,
+    windowLength: windowLength,
     monthKey: monthKey,
     baselineRange: baselineRange,
     pickCostMetric: pickCostMetric,

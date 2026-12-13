@@ -80,6 +80,44 @@ test('rejects an unreadable or failed result', function() {
   assert.strictEqual(M.parseResult(JSON.stringify({ ok: false, error: 'boom' })).ok, false)
 })
 
+test('strips control characters from displayed text', function() {
+  assert.strictEqual(M.text('a\u001b[31mred\u001b[0m'), 'a [31mred [0m')
+  assert.strictEqual(M.text('line\nnext\tok'), 'line\nnext\tok', 'newline and tab survive')
+  assert.strictEqual(M.text('bell\u0007del\u007f\u0085\u009f'), 'bell del   ')
+  assert.strictEqual(M.text(7), '')
+  assert.strictEqual(M.plain('<b>\u001b[1m'), '\u2039b\u203a [1m')
+  const parsed = M.parseResult(result([provider({
+    status: 'Sign-in expired\u001b[2K',
+    error: 'HTTP 401\u0007',
+    limits: [limit('session', 1, cycleEnd, { label: 'Session\u001b]0;x' })]
+  })]))
+  assert.strictEqual(parsed.providers[0].status, 'Sign-in expired [2K')
+  assert.strictEqual(parsed.providers[0].error, 'HTTP 401 ')
+  assert.strictEqual(parsed.providers[0].limits[0].label, 'Session ]0;x')
+})
+
+test('scrubText masks key-shaped values and keeps the prose', function() {
+  const line = 'GET https://openrouter.ai/api/v1/key failed: sk-or-v1-0123456789abcdef0123456789abcdef; ' +
+    'Authorization: Bearer abc123.def456; google ya29.a0AfH6SMBxyz789; ' +
+    'access_token=opaque-token-1 refresh_token: "r3fr3sh" api_key=AIzaSyDummy'
+  const scrubbed = M.scrubText(line, 400)
+  for (const secret of ['0123456789abcdef', 'abc123.def456', 'a0AfH6SMBxyz789', 'opaque-token-1', 'r3fr3sh', 'AIzaSyDummy']) {
+    assert.strictEqual(scrubbed.indexOf(secret), -1, 'masked: ' + secret)
+  }
+  assert.ok(scrubbed.indexOf('GET https://openrouter.ai/api/v1/key failed:') === 0, 'prose stays')
+  assert.ok(scrubbed.indexOf('sk-or-\u2026') >= 0, 'an OpenRouter key')
+  assert.ok(scrubbed.indexOf('Authorization: \u2026') >= 0, 'the authorization value whole')
+  assert.strictEqual(scrubbed.indexOf('Bearer \u2026'), -1, 'no bearer value behind the header')
+  assert.ok(scrubbed.indexOf('ya29.\u2026') >= 0, 'a Google token')
+  assert.ok(scrubbed.indexOf('access_token=\u2026') >= 0)
+  assert.ok(scrubbed.indexOf('refresh_token: "\u2026') >= 0)
+  assert.ok(scrubbed.indexOf('api_key=\u2026') >= 0)
+  assert.strictEqual(M.scrubText('HTTP 429 from OpenRouter; retry in 30s'), 'HTTP 429 from OpenRouter; retry in 30s',
+    'ordinary error prose is untouched')
+  assert.strictEqual(M.scrubText(null), '')
+  assert.strictEqual(M.scrubText('<b>Bearer abc123</b>'), '\u2039b\u203aBearer \u2026\u2039/b\u203a')
+})
+
 test('orders and filters the visible providers', function() {
   const list = [
     provider({ id: 'antigravity', name: 'Antigravity' }),
@@ -461,6 +499,36 @@ test('the cache keeps the account rows and baseline but never a key', function()
   assert.strictEqual(M.baselineArg(injected), '')
 })
 
+test('baseline months must be a real year and month', function() {
+  for (const month of ['2026-00', '2026-13', '2026-99', '1969-12', '2026-1', 'x2026-11']) {
+    assert.strictEqual(M.normalizeBaseline({ month: month, months: 2, average: 5, checkedAt: 1 }), null, month)
+  }
+  const ok = M.normalizeBaseline({ month: '2026-11', months: 2, average: 5, checkedAt: 1 })
+  assert.strictEqual(JSON.stringify(ok), JSON.stringify({ month: '2026-11', months: 2, average: 5, checkedAt: 1 }))
+  assert.strictEqual(M.normalizeBaseline({ month: '2026-12', months: 1, average: 0, checkedAt: 0 }).month, '2026-12')
+})
+
+test('caps provider lists and keeps one entry per agent', function() {
+  assert.strictEqual(M.MAX_PROVIDERS, 32)
+  const same = []
+  for (let i = 0; i < 40; i++) same.push(provider({ id: 'claude', tier: 'tier-' + i }))
+  const one = M.parseResult(result(same))
+  assert.strictEqual(one.providers.length, 1, 'duplicate ids collapse to the first')
+  assert.strictEqual(one.providers[0].tier, 'tier-0', 'the collector order decides')
+
+  const ids = ['openrouter', 'opencode', 'grok', 'codex', 'claude', 'antigravity']
+  const many = []
+  for (let i = 0; i < 40; i++) many.push(provider({ id: ids[i % ids.length], name: 'p' + i }))
+  const parsed = M.parseResult(result(many))
+  assert.ok(parsed.providers.length <= M.MAX_PROVIDERS, 'at most 32 providers')
+  assert.strictEqual(parsed.providers.map(function(p) { return p.name }).join(','), 'p0,p1,p2,p3,p4,p5',
+    'the first of each id, in collector order')
+
+  const doc = { version: 1, fetchedAt: now, attemptedAt: now, failures: 0, error: '', history: {},
+    data: { providers: same } }
+  assert.strictEqual(M.parseCache(JSON.stringify(doc), now).providers.length, 1, 'the cache de-duplicates too')
+})
+
 test('management key status text names the source, never the key', function() {
   assert.strictEqual(M.managementKeyText(accountProvider()), 'Management key: set (Secret Service)')
   assert.strictEqual(M.managementKeyText(accountProvider({ keySource: 'file' })), 'Management key: set (file)')
@@ -552,6 +620,493 @@ test('canFetch separates manual 30s cooldown from automatic 60s floor', function
   assert.strictEqual(M.canFetch(now - 30000, now, true), true)
   assert.strictEqual(M.canFetch(now - 59000, now, false), false)
   assert.strictEqual(M.canFetch(now - 60000, now, false), true)
+})
+
+// ------------------------------------------------------------------- Pace
+
+const paceWeek = M.PACE_WEEK_MS
+// A week window ending on 1 Dec 2026, 00:00 UTC.
+const paceResets = Date.UTC(2026, 11, 1)
+
+function paceAt(fraction) {
+  return paceResets - paceWeek + fraction * paceWeek
+}
+
+function near(actual, expected, message) {
+  assert.ok(Math.abs(actual - expected) < 1e-9,
+    (message || 'near') + ': got ' + actual + ', want ' + expected)
+}
+
+// `PaceTests.eval`: a claude weekly window unless the options say otherwise.
+function paceEval(percent, elapsed, extra) {
+  const options = extra || {}
+  const at = options.now === undefined ? paceAt(elapsed) : options.now
+  const pace = options.pace || {
+    rule: options.rule || M.paceRule(),
+    now: at,
+    locks: options.locks || []
+  }
+  return M.paceEvaluate({
+    providerId: options.providerId || 'claude',
+    key: options.key || 'weekly',
+    percent: percent,
+    resetsAt: options.resetsAt === undefined ? paceResets : options.resetsAt,
+    windowMs: options.windowMs === undefined ? paceWeek : options.windowMs,
+    limited: options.limited === true,
+    capped: options.capped !== false,
+    readAt: options.readAt === undefined ? at : options.readAt,
+    pace: pace
+  })
+}
+
+// A provider with one weekly window; `at` is both the provider's read time and
+// (unless `limitReadAt`) the window's own.
+function paceProvider(percent, at, extra) {
+  const options = extra || {}
+  return M.normalizeProvider({
+    id: options.id || 'claude',
+    available: options.available !== false,
+    tier: 'Max',
+    source: 'test',
+    readAt: options.providerReadAt === undefined ? at : options.providerReadAt,
+    limits: [{
+      key: options.key || 'weekly',
+      label: 'Weekly (7-day)',
+      short: '7d',
+      percent: percent,
+      resetsAt: options.resetsAt === undefined ? paceResets : options.resetsAt,
+      stale: options.stale === true,
+      windowMs: options.windowMs === undefined ? paceWeek : options.windowMs,
+      readAt: options.limitReadAt === undefined ? 0 : options.limitReadAt
+    }]
+  })
+}
+
+test('pace: rule defaults, clamps and window lengths', function() {
+  const rule = M.paceRule()
+  assert.strictEqual([rule.warn, rule.critical, rule.ignoreUsage, rule.lockTime].join(','), '100,150,15,15')
+  near(1 - rule.lockTime / 100, 0.85, 'lock from 85% of the time')
+  const odd = M.paceRule({ warn: NaN, critical: -5, ignoreUsage: 500, lockTime: 200 })
+  assert.strictEqual([odd.warn, odd.critical, odd.ignoreUsage, odd.lockTime].join(','), '100,1,99,90', 'rule clamped')
+  assert.strictEqual(M.paceRule({ warn: undefined }).warn, 100, 'a missing field takes the default')
+  assert.strictEqual(M.PACE_SESSION_MS, 5 * 3600000)
+  assert.strictEqual(M.PACE_DAY_MS, 86400000)
+  assert.strictEqual(M.PACE_WEEK_MS, 7 * 86400000)
+  assert.strictEqual(M.PACE_MAX_WINDOW_MS, 400 * 86400000)
+  assert.strictEqual(M.PACE_MAX_LOCKS, 96)
+
+  assert.strictEqual(M.paceMonthMs(Date.UTC(2026, 11, 1)), 30 * M.PACE_DAY_MS, 'November')
+  assert.strictEqual(M.paceMonthMs(Date.UTC(2027, 2, 1)), 28 * M.PACE_DAY_MS, 'February 2027')
+  assert.strictEqual(M.paceMonthMs(Date.UTC(2027, 0, 15, 6)), 31 * M.PACE_DAY_MS, 'mid-month reset')
+  assert.strictEqual(M.paceMonthMs(0), 30 * M.PACE_DAY_MS, 'unknown reset: 30 days')
+  assert.strictEqual(M.paceIntervalMs('monthly', Date.UTC(2026, 11, 1)), 30 * M.PACE_DAY_MS)
+  assert.strictEqual(M.paceIntervalMs('Weekly', 0), M.PACE_WEEK_MS)
+  assert.strictEqual(M.paceIntervalMs('daily', 0), M.PACE_DAY_MS)
+  assert.strictEqual(M.paceIntervalMs('', 0), null, 'no interval')
+  assert.strictEqual(M.paceIntervalMs('lifetime', 0), null)
+
+  near(M.paceElapsed(paceResets, paceWeek, paceAt(0.25)), 0.25)
+  assert.strictEqual(M.paceElapsed(paceResets, paceWeek, paceResets - 2 * paceWeek), 0, 'clamped at 0')
+  assert.strictEqual(M.paceElapsed(paceResets, paceWeek, paceResets + 1), 1, 'clamped at 1')
+  assert.strictEqual(M.paceElapsed(0, paceWeek, paceAt(0.5)), null, 'no reset')
+  assert.strictEqual(M.paceElapsed(paceResets, 0, paceAt(0.5)), null, 'no length')
+
+  assert.strictEqual(M.normalizeLimit({ key: 'k', windowMs: -1 }).windowMs, 0, 'negative length dropped')
+  assert.strictEqual(M.normalizeLimit({ key: 'k', windowMs: Infinity }).windowMs, 0)
+  assert.strictEqual(M.normalizeLimit({ key: 'k', windowMs: 1000 * M.PACE_DAY_MS }).windowMs, 0, 'too long')
+  assert.strictEqual(M.normalizeLimit({ key: 'k', windowMs: paceWeek }).windowMs, paceWeek)
+  assert.strictEqual(M.normalizeLimit({ key: 'k', readAt: 0 }).readAt, 0)
+  assert.strictEqual(M.normalizeLimit({ key: 'k', readAt: -4 }).readAt, 0, 'a broken reading time is unknown')
+})
+
+test('pace: the worked examples, thresholds and hard states', function() {
+  // 40% two days into a week, 60% four hours into a five-hour session.
+  const weekly = paceEval(40, 2 / 7)
+  assert.strictEqual(weekly.state, 'warning', '40% at 2 of 7 days')
+  near(weekly.pace, 140, 'pace 140%')
+  const session = M.paceEvaluate({
+    providerId: 'claude', key: 'session', percent: 60, resetsAt: paceResets,
+    windowMs: M.PACE_SESSION_MS, limited: false, readAt: paceResets - 3600000,
+    pace: { rule: M.paceRule(), now: paceResets - 3600000, locks: [] }
+  })
+  assert.strictEqual(session.state, 'normal', '60% at 4 of 5 hours')
+  near(session.pace, 75)
+
+  assert.strictEqual(paceEval(50, 0.5).state, 'warning', 'exactly 100%: warning')
+  assert.strictEqual(paceEval(49, 0.5).state, 'normal')
+  assert.strictEqual(paceEval(75, 0.5).state, 'critical', 'exactly 150%: critical')
+  assert.strictEqual(paceEval(60, 2 / 7).state, 'critical', '210%')
+  assert.strictEqual(paceEval(40, 0.5, { rule: M.paceRule({ warn: 70, critical: 90 }) }).state, 'warning',
+    'custom thresholds')
+
+  // Hard states first.
+  assert.strictEqual(paceEval(5, 0.5, { limited: true }).state, 'critical', 'limited is always critical')
+  assert.strictEqual(paceEval(100, 0.99).state, 'critical', 'a full window is critical')
+  assert.strictEqual(paceEval(100, 0.99).pace, null)
+  assert.strictEqual(paceEval(120, 0.99, { capped: false }).state, 'warning', 'uncapped 120% at 99%: paced')
+
+  // No timing → normal.
+  assert.strictEqual(paceEval(90, 0.1, { windowMs: 0 }).state, 'normal', 'unknown length')
+  assert.strictEqual(paceEval(90, 0.1, { resetsAt: 0 }).state, 'normal', 'unknown reset')
+  assert.strictEqual(paceEval(90, 0.5, { now: paceResets + 1 }).state, 'normal', 'the window has reset since')
+  assert.strictEqual(paceEval(90, 0.5, { now: paceResets + 1 }).pace, null)
+
+  // The usage gate at the start.
+  const early = paceEval(10, 0.01)
+  assert.strictEqual(early.state, 'normal', '10% in the first hour: under the 15% gate')
+  assert.strictEqual(early.pace, null, 'no pace shown under the gate')
+  assert.strictEqual(paceEval(16, 0.01).state, 'critical', 'past the gate early: a real burst')
+  assert.strictEqual(paceEval(35, 0.05, { rule: M.paceRule({ ignoreUsage: 40 }) }).state, 'normal', 'a 40% gate')
+  assert.strictEqual(paceEval(1, 0.0001, { rule: M.paceRule({ ignoreUsage: 0 }) }).state, 'critical',
+    'gate off: anything early is fast')
+  assert.strictEqual(paceEval(0, 0, { rule: M.paceRule({ ignoreUsage: 0 }) }).state, 'normal',
+    'nothing used is never fast')
+})
+
+test('pace: the reading\'s own time', function() {
+  // An hour-old 40% at 2/7 is judged at 2/7, not now.
+  const old = paceEval(40, 2 / 7, { readAt: paceAt(2 / 7), now: paceAt(4 / 7) })
+  near(old.pace, 140, 'elapsed at readAt')
+  near(paceEval(40, 0.5, { readAt: paceAt(0.9), now: paceAt(0.5) }).pace, 80,
+    'a readAt in the future counts as now')
+  // A readAt from before the window began (Grok's CLI snapshot next to its Bot
+  // window) is not this window's reading, so it is judged now.
+  near(paceEval(40, 0.5, { readAt: paceResets - 2 * paceWeek, now: paceAt(0.5) }).pace, 80,
+    'readAt before the window: now')
+  assert.strictEqual(M.paceReadingTime(paceAt(0.2), paceAt(0.5), paceResets, paceWeek), paceAt(0.2))
+  assert.strictEqual(M.paceReadingTime(0, paceAt(0.5), paceResets, paceWeek), paceAt(0.5))
+
+  // A window's own reading time wins over the provider's.
+  const grok = M.normalizeProvider({
+    id: 'grok', available: true, source: 'test', readAt: paceAt(2 / 7),
+    limits: [{ key: 'bot', label: 'Grok Bot weekly', short: 'bot', percent: 40,
+      resetsAt: paceResets, windowMs: paceWeek, readAt: paceAt(4 / 7) }]
+  })
+  const pace = { rule: M.paceRule(), now: paceAt(5 / 7), locks: [] }
+  const bot = M.windowsFor(grok, M.emptyHistory(), 70, 90, { pace: pace })[0]
+  assert.strictEqual(bot.readAt, paceAt(4 / 7))
+  near(bot.pace, 70, '40% judged at the Bot reading\'s 4/7, not the snapshot\'s 2/7')
+  const botLocks = M.updatePaceLocks([], [grok], M.emptyHistory(), { pace: pace })
+  near(botLocks[0].elapsed, 4 / 7, 'locks record the window\'s own time')
+})
+
+test('pace: the lock holds the pre-lock reading', function() {
+  const pre = [{ provider: 'claude', key: 'weekly', resetsAt: paceResets, percent: 40, elapsed: 0.8 }]
+  const held = paceEval(99, 0.9, { locks: pre })
+  assert.strictEqual(held.state, 'normal', 'a final burst doesn\'t color: 40% at 80% held')
+  near(held.pace, 50)
+  assert.strictEqual(held.locked, true)
+  const hot = [{ provider: 'claude', key: 'weekly', resetsAt: paceResets, percent: 96, elapsed: 0.8 }]
+  assert.strictEqual(paceEval(97, 0.95, { locks: hot }).state, 'warning', 'nor clears it: 96% at 80% held')
+  assert.strictEqual(paceEval(100, 0.95, { locks: pre }).state, 'critical', 'but a full window is still critical')
+  assert.strictEqual(paceEval(60, 0.95, { locks: pre, limited: true }).state, 'critical', 'and so is a limited one')
+  assert.strictEqual(paceEval(99, 0.84, { locks: pre }).locked, false, 'before the lock point: live')
+  assert.strictEqual(paceEval(99, 0.9).locked, false, 'no record: the live reading')
+  assert.strictEqual(paceEval(99, 0.9, { rule: M.paceRule({ lockTime: 0 }), locks: pre }).locked, false, 'lock off')
+
+  const jitter = [{ provider: 'claude', key: 'weekly', resetsAt: paceResets - 90000, percent: 40, elapsed: 0.8 }]
+  assert.strictEqual(paceEval(99, 0.9, { locks: jitter }).locked, true, 'a reset moved by 90 s is the same window')
+  const lastWeek = [{ provider: 'claude', key: 'weekly', resetsAt: paceResets - paceWeek, percent: 40, elapsed: 0.8 }]
+  assert.strictEqual(paceEval(99, 0.9, { locks: lastWeek }).locked, false, 'last week\'s lock doesn\'t apply')
+  const otherKey = [{ provider: 'codex', key: 'weekly', resetsAt: paceResets, percent: 40, elapsed: 0.8 }]
+  assert.strictEqual(paceEval(99, 0.9, { locks: otherKey }).locked, false, 'another agent\'s lock doesn\'t apply')
+  const low = [{ provider: 'claude', key: 'weekly', resetsAt: paceResets, percent: 10, elapsed: 0.8 }]
+  assert.strictEqual(paceEval(90, 0.9, { locks: low }).state, 'normal', 'the gate applies to the held reading')
+})
+
+test('pace: lock recording replaces, holds and drops', function() {
+  const rule = M.paceRule()
+  function record(locks, percent, at, now, extra) {
+    return M.updatePaceLocks(locks, [paceProvider(percent, at, extra)], M.emptyHistory(), {
+      pace: { rule: rule, now: now === undefined ? at : now }
+    })
+  }
+  let locks = record([], 20, paceAt(0.3))
+  assert.strictEqual(locks.length, 1, 'recorded')
+  locks = record(locks, 50, paceAt(0.8))
+  assert.strictEqual(locks[0].percent, 50, 'each pre-lock reading replaces the last')
+  near(locks[0].elapsed, 0.8)
+  locks = record(locks, 95, paceAt(0.9))
+  assert.strictEqual(locks[0].percent, 50, 'inside the lock period the record stays')
+  assert.strictEqual(locks.length, 1)
+
+  let late = record([], 70, paceAt(0.9))
+  assert.strictEqual(late[0].percent, 70, 'first seen inside the lock period: locks at that reading')
+  late = record(late, 99, paceAt(0.95))
+  assert.strictEqual(late[0].percent, 70, 'and keeps it')
+
+  assert.strictEqual(record([], 70, paceAt(0.5), paceAt(0.5), { stale: true }).length, 0,
+    'stale readings are not recorded')
+  assert.strictEqual(M.updatePaceLocks([], [paceProvider(70, paceAt(0.5), { available: false })],
+    M.emptyHistory(), { pace: { rule: rule, now: paceAt(0.5) } }).length, 0, 'hidden agents are not recorded')
+
+  const next = M.updatePaceLocks(locks, [paceProvider(5, paceResets + 60000, { resetsAt: paceResets + paceWeek })],
+    M.emptyHistory(), { pace: { rule: rule, now: paceResets + 60000 } })
+  assert.strictEqual(next.length, 1, 'a window that reset is dropped; the new one recorded')
+  assert.strictEqual(next[0].resetsAt, paceResets + paceWeek)
+
+  const moved = record(locks, 96, paceAt(0.92), paceAt(0.92), { resetsAt: paceResets + 30000 })
+  assert.strictEqual(moved.length, 1, 'a jittered reset updates nothing and adds nothing')
+  assert.strictEqual(moved[0].percent, 50)
+})
+
+test('pace: locks are bounded and sanitized', function() {
+  const many = []
+  for (let i = 0; i < 200; i++) {
+    many.push({ provider: 'claude', key: 'k' + i, resetsAt: paceResets + i, percent: 10, elapsed: 0.5 })
+  }
+  assert.strictEqual(M.normalizePaceLocks(many, paceAt(0.5)).length, 96, 'at most 96')
+  const junk = M.normalizePaceLocks([
+    { provider: 'nobody', key: 'weekly', resetsAt: paceResets, percent: 10, elapsed: 0.5 },
+    { provider: 'claude', key: '', resetsAt: paceResets, percent: 10, elapsed: 0.5 },
+    { provider: 'claude', key: 'weekly', resetsAt: NaN, percent: 10, elapsed: 0.5 },
+    { provider: 'claude', key: 'weekly', resetsAt: paceResets, percent: -4, elapsed: 7 }
+  ], paceAt(0.5))
+  assert.strictEqual(junk.length, 1, 'unknown agents, empty keys, broken numbers dropped')
+  assert.strictEqual(junk[0].percent, 0)
+  assert.strictEqual(junk[0].elapsed, 1)
+  const reset = [{ provider: 'claude', key: 'weekly', resetsAt: paceAt(0.1), percent: 10, elapsed: 0.1 }]
+  assert.strictEqual(M.normalizePaceLocks(reset, paceAt(0.5)).length, 0, 'a window that has reset is dropped')
+  assert.strictEqual(M.normalizePaceLocks({ entries: reset }, paceAt(0)).length, 1, 'an older { entries } shape loads')
+  const far = [{ provider: 'claude', key: 'weekly', resetsAt: paceAt(0.5) + M.PACE_MAX_WINDOW_MS + 1, percent: 10, elapsed: 0.5 }]
+  assert.strictEqual(M.normalizePaceLocks(far, paceAt(0.5)).length, 0, 'a lock beyond the longest window is dropped')
+  const edge = [{ provider: 'claude', key: 'weekly', resetsAt: paceAt(0.5) + M.PACE_MAX_WINDOW_MS, percent: 10, elapsed: 0.5 }]
+  assert.strictEqual(M.normalizePaceLocks(edge, paceAt(0.5)).length, 1, 'a lock at the 400-day bound is kept')
+})
+
+test('pace: dynamic versus static windows, hero and captions', function() {
+  const at = paceAt(2 / 7)
+  const p = M.parseResult(result([{
+    id: 'claude', name: 'Claude', available: true, tier: 'Max', status: '', source: 'test', readAt: at,
+    limits: [
+      { key: 'session', label: 'Session (5-hour)', short: '5h', detail: 'Session (5-hour)', percent: 60,
+        resetsAt: at + 3600000, windowMs: M.PACE_SESSION_MS },
+      { key: 'weekly', label: 'Weekly (7-day)', short: '7d', detail: 'Weekly (7-day)', percent: 40,
+        resetsAt: paceResets, windowMs: paceWeek },
+      { key: 'other', label: 'Other', short: 'o', detail: 'Other', percent: 95, resetsAt: paceResets }
+    ]
+  }])).providers[0]
+  const pace = { rule: M.paceRule(), now: at, locks: [] }
+
+  // Static: unchanged, the length still carried.
+  const fixed = M.windowsFor(p, M.emptyHistory(), 70, 90, {})
+  assert.strictEqual(fixed.map(function(w) { return w.state }).join(','), 'normal,normal,critical',
+    'static thresholds as before')
+  assert.strictEqual(fixed.map(function(w) { return w.pace }).join(','), ',,', 'no pace in static mode')
+  assert.strictEqual(fixed.map(function(w) { return w.windowMs }).join(','),
+    [M.PACE_SESSION_MS, paceWeek, 0].join(','))
+  assert.strictEqual(fixed.map(function(w) { return w.paceLocked }).join(','), 'false,false,false')
+
+  // Dynamic: every window by pace; the session (60% with 1 h left) is under pace.
+  const dyn = M.windowsFor(p, M.emptyHistory(), 70, 90, { pace: pace })
+  assert.strictEqual(dyn.map(function(w) { return w.state }).join(','), 'normal,warning,normal',
+    '60% at 4 of 5 h, 40% at 2 of 7 d, no length')
+  near(dyn[1].pace, 140)
+  assert.strictEqual(dyn[2].pace, null, 'no length: no pace')
+  // Every window is ranked: the paced weekly is not masked by the 95% window.
+  assert.strictEqual(M.providerColor(p, M.emptyHistory(), 70, 90, { pace: pace }), 'warning')
+  assert.strictEqual(M.isAlarming(p, M.emptyHistory(), 70, 90, { pace: pace }), false)
+  assert.strictEqual(M.isAlarming(p, M.emptyHistory(), 70, 90, {}), true, 'the static view would alarm')
+  assert.strictEqual(M.heroState([p], M.emptyHistory(), 70, 90, {}), 'critical', 'static hero: the top percent')
+  assert.strictEqual(M.heroState([p], M.emptyHistory(), 70, 90, { pace: pace }), 'normal',
+    'dynamic hero: the top window\'s own color')
+
+  // Captions and tooltips say why.
+  assert.ok(M.windowCaption(dyn[1], at).indexOf('pace 140%') >= 0, 'caption shows the pace')
+  assert.ok(M.windowCaption(fixed[1], at).indexOf('pace') < 0, 'not in static mode')
+  const held = Object.assign({}, dyn[1], { paceLocked: true })
+  assert.ok(M.windowCaption(held, at).indexOf('pace 140% (held)') >= 0, 'held pace')
+  assert.ok(M.providerTooltip(p, M.emptyHistory(), at, 70, 90, { pace: pace }).indexOf('pace 140%') >= 0,
+    'tooltip too')
+})
+
+test('pace: providerColor ranks every window, not the largest percent', function() {
+  // 20% with 5% of a week gone is a 400% pace; 90% with no length is unpaced.
+  const p = M.normalizeProvider({
+    id: 'claude', available: true, readAt: paceAt(0.05),
+    limits: [
+      { key: 'weekly', label: 'Weekly (7-day)', short: '7d', detail: 'Weekly (7-day)',
+        percent: 20, resetsAt: paceResets, windowMs: paceWeek },
+      { key: 'other', label: 'Other', short: 'o', detail: 'Other', percent: 90, resetsAt: paceResets }
+    ]
+  })
+  const pace = { rule: M.paceRule(), now: paceAt(0.05), locks: [] }
+  const windows = M.windowsFor(p, M.emptyHistory(), 70, 90, { pace: pace })
+  assert.strictEqual(windows[0].state, 'critical', '20% at 5% of a week is a 400% pace')
+  assert.strictEqual(windows[1].state, 'normal', '90% with no length is not paced')
+  assert.strictEqual(M.providerColor(p, M.emptyHistory(), 70, 90, { pace: pace }), 'critical',
+    'the paced window is not masked by the larger percent')
+  assert.strictEqual(M.isAlarming(p, M.emptyHistory(), 70, 90, { pace: pace }), true)
+  assert.strictEqual(M.providerColor(p, M.emptyHistory(), 70, 90, {}), 'critical',
+    'static is unchanged: 90% is critical')
+
+  // Static: the worst colour, as before (highest percent here is the warning).
+  const staticMixed = M.normalizeProvider({
+    id: 'claude', available: true,
+    limits: [
+      { key: 'weekly', label: 'Weekly (7-day)', short: '7d', percent: 20, resetsAt: paceResets },
+      { key: 'other', label: 'Other', short: 'o', percent: 85, resetsAt: paceResets }
+    ]
+  })
+  assert.strictEqual(M.providerColor(staticMixed, M.emptyHistory(), 70, 90, {}), 'warning')
+
+  // A limited window is critical whatever its percent or staleness.
+  const limited = M.normalizeProvider({
+    id: 'claude', available: true,
+    limits: [
+      { key: 'weekly', label: 'Weekly', short: '7d', percent: 5, limited: true, stale: true,
+        resetsAt: paceResets, windowMs: paceWeek },
+      { key: 'other', label: 'Other', short: 'o', percent: 90, resetsAt: paceResets }
+    ]
+  })
+  assert.strictEqual(M.providerColor(limited, M.emptyHistory(), 70, 90, {}), 'critical')
+
+  // A stale reading can't outrank a live one; with none live, all are ranked.
+  const stale = M.normalizeProvider({
+    id: 'claude', available: true,
+    limits: [
+      { key: 'weekly', label: 'Weekly', short: '7d', percent: 95, stale: true, resetsAt: paceResets },
+      { key: 'other', label: 'Other', short: 'o', percent: 10, resetsAt: paceResets }
+    ]
+  })
+  assert.strictEqual(M.providerColor(stale, M.emptyHistory(), 70, 90, {}), 'normal', 'live windows first')
+  const allStale = M.normalizeProvider({
+    id: 'claude', available: true,
+    limits: [{ key: 'weekly', label: 'Weekly', short: '7d', percent: 95, stale: true, resetsAt: paceResets }]
+  })
+  assert.strictEqual(M.providerColor(allStale, M.emptyHistory(), 70, 90, {}), 'critical',
+    'every window stale: rank them all')
+})
+
+test('pace: OpenRouter money windows and account rows', function() {
+  const mid = Date.UTC(2026, 10, 16)
+  const pace = { rule: M.paceRule(), now: mid, locks: [] }
+  const report = M.normalizeProvider({
+    id: 'openrouter', available: true, source: 'test', readAt: mid,
+    money: { label: 'key', limit: 10, spend: 6, resetInterval: 'monthly', resetsAt: paceResets, credits: null }
+  })
+  const paced = M.openrouterWindow(report, M.emptyHistory(), 70, 90, { pace: pace })
+  near(paced.pace, 120, '60% at half the month')
+  assert.strictEqual(paced.color, 'warning')
+  assert.strictEqual(paced.windowMs, 30 * M.PACE_DAY_MS, 'the month to its reset')
+  assert.strictEqual(paced.paceLocked, false)
+  assert.strictEqual(M.openrouterWindow(report, M.emptyHistory(), 70, 90, {}).color, 'normal',
+    'static: 60% is under 70')
+  assert.strictEqual(M.barDollarsText(report, M.emptyHistory(), 70, 90, { pace: pace }), '')
+
+  // The account-wide month against its average is uncapped and paced; over it
+  // stays yellow in both modes.
+  function account(spend, average) {
+    return M.normalizeProvider({
+      id: 'openrouter', available: true, source: 'test', readAt: mid,
+      limits: [{ key: 'key-a', label: 'a', short: 'key', percent: 40, resetsAt: paceResets,
+        windowMs: 30 * M.PACE_DAY_MS }],
+      money: {
+        scope: 'account', label: 'All keys', limit: null, spend: spend, resetInterval: 'monthly',
+        resetsAt: paceResets, credits: null,
+        baseline: { month: '2026-11', months: 2, average: average, checkedAt: mid }
+      }
+    })
+  }
+  const under = M.windowsFor(account(80, 120), M.emptyHistory(), 70, 90,
+    { averageMonths: 2, keyRows: 1, pace: pace })
+  near(under[0].pace, 80 / 120 * 100 / 0.5, 'the month against its average at half the month')
+  assert.strictEqual(under[0].color, 'warning')
+  assert.strictEqual(under[0].windowMs, 30 * M.PACE_DAY_MS)
+  assert.strictEqual(under[1].windowMs, 30 * M.PACE_DAY_MS, 'a key row uses its own length')
+
+  const over = M.windowsFor(account(130, 120), M.emptyHistory(), 70, 90,
+    { averageMonths: 2, keyRows: 0, pace: pace })[0]
+  assert.strictEqual(over.over, true)
+  assert.strictEqual(over.color, 'yellow', 'over the average stays yellow')
+  assert.strictEqual(over.state, 'normal')
+  assert.ok(over.pace > 200, 'the percent over 100 is still paced')
+  assert.strictEqual(M.windowsFor(account(130, 120), M.emptyHistory(), 70, 90,
+    { averageMonths: 2, keyRows: 0, pace: pace })[0].color, 'yellow')
+})
+
+test('pace: console budgets', function() {
+  const budget = M.normalizeBudget({
+    id: 'console', limit: 10, spent: 5, resetsAt: paceResets, windowMs: 30 * M.PACE_DAY_MS
+  })
+  assert.strictEqual(budget.windowMs, 30 * M.PACE_DAY_MS)
+  const oc = M.normalizeProvider({ id: 'opencode', available: true, readAt: Date.UTC(2026, 10, 7) })
+  const pace = { rule: M.paceRule(), now: Date.UTC(2026, 10, 7), locks: [] }
+  assert.strictEqual(M.budgetState(budget, oc, 70, 90, { pace: pace }), 'critical', '50% in 6 of 30 days')
+  assert.strictEqual(M.budgetState(budget, oc, 70, 90, {}), 'normal', 'static: 50%')
+  const bare = M.normalizeBudget({ id: 'x', limit: 10, spent: 9 })
+  assert.strictEqual(M.budgetState(bare, oc, 70, 90, { pace: pace }), 'normal', 'no period')
+  const full = M.normalizeBudget({ id: 'x', limit: 10, spent: 10 })
+  assert.strictEqual(M.budgetState(full, oc, 70, 90, { pace: pace }), 'critical', 'a full budget')
+  assert.strictEqual(M.budgetState(full, oc, 70, 90, { pace: null }), 'critical')
+
+  const withBudget = M.normalizeProvider({
+    id: 'opencode', available: true, readAt: Date.UTC(2026, 10, 7), budgets: [budget]
+  })
+  const locks = M.updatePaceLocks([], [withBudget], M.emptyHistory(), { pace: pace })
+  assert.strictEqual(locks.length, 1)
+  assert.strictEqual(locks[0].key, 'budget-console', 'budget rows are keyed by name')
+  near(locks[0].elapsed, 6 / 30)
+})
+
+test('pace: the cache round-trips locks and window lengths', function() {
+  const at = paceAt(0.5)
+  const locks = [{ provider: 'claude', key: 'weekly', resetsAt: paceResets, percent: 40, elapsed: 0.4 }]
+  const p = paceProvider(40, at)
+  p.budgets = [M.normalizeBudget({
+    id: 'console', limit: 10, spent: 1, resetsAt: paceResets, windowMs: paceWeek
+  })]
+  const doc = M.serializeCache([p], M.emptyHistory(), at, at, 0, '', locks)
+  const back = M.parseCache(doc, at)
+  assert.strictEqual(JSON.stringify(back.paceLocks), JSON.stringify(locks), 'locks round-trip')
+  assert.strictEqual(back.providers[0].limits[0].windowMs, paceWeek, 'window length round-trips')
+  assert.strictEqual(back.providers[0].limits[0].readAt, 0, 'an unknown window readAt stays unknown')
+  assert.strictEqual(back.providers[0].readAt, at, 'the provider read time round-trips')
+  assert.strictEqual(back.providers[0].budgets[0].windowMs, paceWeek)
+  assert.strictEqual(back.providers[0].budgets[0].resetsAt, paceResets)
+  assert.strictEqual(M.parseCache(doc, paceResets + 1).paceLocks.length, 0, 'expired locks drop on read')
+
+  const own = M.normalizeProvider({
+    id: 'grok', available: true,
+    limits: [{ key: 'bot', label: 'b', short: 'b', percent: 1, readAt: at }]
+  })
+  const botRaw = M.serializeCache([own], M.emptyHistory(), at, at, 0, '')
+  assert.strictEqual(M.parseCache(botRaw, at).providers[0].limits[0].readAt, at,
+    'a window\'s own reading time round-trips')
+
+  // Derived fields are repaired on read, never written.
+  const decorated = paceProvider(40, at)
+  decorated.limits[0].pace = 140
+  decorated.limits[0].paceLocked = true
+  const slim = M.serializeCache([decorated], M.emptyHistory(), at, at, 0, '')
+  assert.strictEqual(slim.indexOf('"pace"'), -1, 'derived pace is never persisted')
+  assert.strictEqual(slim.indexOf('"paceLocked"'), -1)
+})
+
+test('pace: an older cache loads with no windows or locks', function() {
+  const old = JSON.stringify({
+    version: 1, fetchedAt: 1, attemptedAt: 1, failures: 0, error: '', history: {},
+    data: { providers: [{
+      id: 'claude', name: 'Claude', available: true, tier: '', status: '', hint: '', error: '',
+      source: 'x', limits: [{ key: 'weekly', label: 'W', short: '7d', percent: 5, resetsAt: 0,
+        limited: false, stale: false }],
+      activity: { period: 'today', prompts: 0, tokens: 0 }, budgets: [], readAt: 0
+    }] }
+  })
+  const parsed = M.parseCache(old, paceAt(0.5))
+  assert.strictEqual(parsed.providers.length, 1, 'an older cache still loads')
+  assert.strictEqual(parsed.providers[0].limits[0].windowMs, 0)
+  assert.strictEqual(parsed.providers[0].limits[0].readAt, 0)
+  assert.strictEqual(parsed.providers[0].readAt, 0)
+  assert.strictEqual(parsed.paceLocks.length, 0)
+
+  const broken = JSON.parse(old)
+  broken.paceLocks = [
+    { provider: 'claude' },
+    { provider: 'claude', key: 'weekly', resetsAt: paceResets, percent: 40, elapsed: 0.4 }
+  ]
+  assert.strictEqual(M.parseCache(JSON.stringify(broken), paceAt(0.5)).paceLocks.length, 1,
+    'a broken lock is dropped, not the list')
 })
 
 process.stdout.write('all model tests passed\n')
