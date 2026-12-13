@@ -98,6 +98,8 @@ Panel {
   // 3 Advanced, 4 About. Reset to General whenever the view opens or closes.
   property int settingsTab: 0
   readonly property var settingsTabNames: ["General", "Agents", "Thresholds", "Advanced", "About"]
+  // The agent list's scroll position, restored when Settings closes.
+  property real agentsScrollY: 0
 
   // Select a settings page and bring its first row into view. Tab/Backtab
   // cycle the pages while the panel has the keyboard.
@@ -116,8 +118,14 @@ Panel {
   // are ordinary typing there); the field releases focus on Enter or Esc.
   property Item settingsFocusItem: null
   onSettingsOpenChanged: {
-    root.selectTab(0)
-    if (!settingsOpen) root.cancelKeyEdit()
+    if (settingsOpen) {
+      root.agentsScrollY = panelFlick ? panelFlick.contentY : 0
+      root.selectTab(0)
+    } else {
+      root.cancelKeyEdit()
+      // Return to where the agent list was, not to the hero.
+      Qt.callLater(function() { if (panelFlick) panelFlick.contentY = root.agentsScrollY })
+    }
   }
   // The management key is transient: leaving the Advanced tab clears the
   // draft and the reveal state, so it cannot reappear on returning.
@@ -207,14 +215,18 @@ Panel {
 
   readonly property string heroDetail: {
     var top = null
+    var cap = 100
     for (var i = 0; i < visibleProviders.length; i++) {
       var list = Model.windowsFor(visibleProviders[i], history, warnPercent, criticalPercent, orOptions)
       for (var j = 0; j < list.length; j++) {
         if (list[j].mode !== "meter") continue
-        if (top === null || list[j].percent > top) top = list[j].percent
+        if (top === null || list[j].percent > top) {
+          top = list[j].percent
+          cap = list[j].percentCap || 100
+        }
       }
     }
-    return top === null ? "" : Model.percentText(top)
+    return top === null ? "" : Model.percentText(top, cap)
   }
   readonly property string heroMeta: {
     var parts = []
@@ -373,7 +385,7 @@ Panel {
   // color is refused instead of becoming an invalid QML color.
   function saveColor(name, value) {
     var next = String(value || "").trim()
-    if (next !== "" && !/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(next)) return false
+    if (next !== "" && !/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(next)) return false
     if (next !== String(setting(name, ""))) root.saveSetting(name, next)
     return true
   }
@@ -761,6 +773,11 @@ Panel {
   // already redraws from the observed history meanwhile.
   onOpenrouterAverageMonthsChanged: {
     if (root.pollLeader && root.cacheLoadAttempted) root.requestFetch("auto")
+  }
+
+  // A new interval applies to the current wait, not only after the next fetch.
+  onRefreshIntervalSecChanged: {
+    if (root.pollLeader && root.cacheLoadAttempted) root.scheduleNextPoll(root.nextAutoDelayMs())
   }
 
   // --------------------------------------------------------------- lifecycle
@@ -1450,6 +1467,17 @@ Panel {
               }
             }
 
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              visible: root.errorText !== ""
+              text: root.errorText
+              color: root.stateColor("warning")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
             // ------------------------------------------------------- General
             Column {
               width: parent.width
@@ -1847,7 +1875,10 @@ Panel {
                     if (activeFocus) root.settingsFocusItem = warningColorField
                     else if (root.settingsFocusItem === warningColorField) root.settingsFocusItem = null
                   }
-                  Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+                  Keys.onEscapePressed: {
+                    text = root.warningColor
+                    keyCatcher.forceActiveFocus()
+                  }
                 }
 
                 Rectangle {
@@ -1897,7 +1928,10 @@ Panel {
                     if (activeFocus) root.settingsFocusItem = criticalColorField
                     else if (root.settingsFocusItem === criticalColorField) root.settingsFocusItem = null
                   }
-                  Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+                  Keys.onEscapePressed: {
+                    text = root.criticalColor
+                    keyCatcher.forceActiveFocus()
+                  }
                 }
 
                 Rectangle {
@@ -2190,7 +2224,7 @@ Panel {
               }
 
               PathFieldRow {
-                label: "Grok Bot cache"
+                label: "Grok Bot cache dir"
                 value: root.botHome
                 settingKey: "botHome"
                 placeholder: "~/.config/Grok Bot/…"
@@ -2218,21 +2252,21 @@ Panel {
               }
 
               PathFieldRow {
-                label: "opencode"
+                label: "OpenCode"
                 value: root.opencodeCommand
                 settingKey: "opencodeCommand"
                 placeholder: "opencode on the login PATH"
               }
 
               PathFieldRow {
-                label: "codex"
+                label: "Codex"
                 value: root.codexCommand
                 settingKey: "codexCommand"
                 placeholder: "omarchy-agent-usage-codex"
               }
 
               PathFieldRow {
-                label: "claude"
+                label: "Claude"
                 value: root.claudeCommand
                 settingKey: "claudeCommand"
                 placeholder: "omarchy-agent-usage-claude"
@@ -2269,7 +2303,7 @@ Panel {
                   foreground: root.foreground
                   hoverColor: root.urgent
                   fontFamily: root.fontFamily
-                  enabled: !clearCacheProc.running
+                  enabled: !clearCacheProc.running && !root.busy
                   onClicked: root.clearCache()
                 }
 
@@ -2500,7 +2534,7 @@ Panel {
     Text {
       textFormat: Text.PlainText
       anchors.verticalCenter: parent.verticalCenter
-      width: Style.space(24)
+      width: Math.max(Style.space(28), Math.round(Style.font.body * 2.6))
       horizontalAlignment: Text.AlignHCenter
       text: String(stepper.value)
       color: root.foreground
@@ -2661,7 +2695,10 @@ Panel {
         pathRow.persist()
         keyCatcher.forceActiveFocus()
       }
-      Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+      Keys.onEscapePressed: {
+        pathField.text = pathRow.value
+        keyCatcher.forceActiveFocus()
+      }
     }
   }
 

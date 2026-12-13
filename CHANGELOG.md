@@ -26,15 +26,18 @@
   unchanged.
 - **The pace is visible.** In dynamic mode the panel caption and the agent
   tooltip show each window's pace (`pace 140%`, `pace 140% (held)` over the
-  last stretch). OpenRouter stays yellow when it is over the previous cycle or
-  average.
+  last stretch); a window the source marks as limited says so, and a window
+  with no known length says that pace is unavailable. OpenRouter stays yellow
+  when it is over the previous cycle or average.
 - **Tabbed settings.** The panel's settings view now has five tabs: **General**
   (bar style, refresh interval, local activity), **Agents** (show switches and
   drag order), **Thresholds** (mode, sliders and colors, a live preview),
   **Advanced** (the OpenRouter management key and account view, optional paths
   and commands, cache path, clear cache and refresh) and **About** (version,
   homepage, cache path, license, read status). The hero shows a state dot
-  beside its mark when a window is warning or critical.
+  beside its mark when a window is warning or critical; Esc cancels an edit,
+  the agent list keeps its scroll position, and a failed write is shown on the
+  settings page.
 - **Security hardening.** The management-key field clears its own text on
   every exit path (submit, Esc, closing settings, leaving the Advanced tab).
   The Antigravity `agy` fallback runs in a unique

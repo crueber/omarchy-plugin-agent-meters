@@ -1463,8 +1463,9 @@ function windowValueText(window) {
 }
 
 // "$49.93 of $61.20 avg (Sep–Oct) · Resets in 11d 7h · over the 2-month average"
-// (dynamic thresholds add "pace 140%", "pace 140% (held)"; `options` is taken
-// for a uniform display signature and the pace text comes from the window).
+// (dynamic thresholds add "pace 140%", "pace 140% (held)"; a limited window
+// adds "limited by the provider", and in dynamic mode a meter window with no
+// length adds "window length unknown"; `options` carries the pace).
 function windowCaption(window, nowMs, options) {
   if (!window) return ""
   var parts = []
@@ -1475,6 +1476,10 @@ function windowCaption(window, nowMs, options) {
   var reset = resetText(window.resetsAt, nowMs)
   if (reset !== "") parts.push(reset)
   if (window.stale) parts.push("stale reading")
+  if (window.limited) parts.push("limited by the provider")
+  if (paceOf(options) && window.mode === "meter" && !(number(window.windowMs) > 0)) {
+    parts.push("window length unknown")
+  }
   var pace = paceText(window)
   if (pace !== "") parts.push(pace)
   if (window.over) parts.push(window.overNote || "over the previous cycle")

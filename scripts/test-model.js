@@ -916,6 +916,17 @@ test('pace: dynamic versus static windows, hero and captions', function() {
   assert.ok(M.windowCaption(fixed[1], at).indexOf('pace') < 0, 'not in static mode')
   const held = Object.assign({}, dyn[1], { paceLocked: true })
   assert.ok(M.windowCaption(held, at).indexOf('pace 140% (held)') >= 0, 'held pace')
+  assert.ok(M.windowCaption(dyn[2], at, { pace: pace }).indexOf('window length unknown') >= 0,
+    'a meter with no length says so in dynamic mode')
+  // A source-limited window explains its red 0%.
+  const limitedProvider = M.normalizeProvider({
+    id: 'claude', available: true,
+    limits: [{ key: 'weekly', label: 'Weekly', short: '7d', detail: 'Weekly', percent: 0,
+      resetsAt: paceResets, limited: true, windowMs: paceWeek }]
+  })
+  const limitedWindow = M.windowsFor(limitedProvider, M.emptyHistory(), 70, 90, { pace: pace })[0]
+  assert.ok(M.windowCaption(limitedWindow, at, { pace: pace }).indexOf('limited by the provider') >= 0,
+    'a limited window says why it is critical')
   assert.ok(M.providerTooltip(p, M.emptyHistory(), at, 70, 90, { pace: pace }).indexOf('pace 140%') >= 0,
     'tooltip too')
 })
