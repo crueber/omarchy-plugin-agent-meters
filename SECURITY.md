@@ -178,10 +178,11 @@ quoting.
 
 ## Preview images
 
-`preview.png` and `screenshots/bar.png` are composed offline from invented
-data. No real key, account, workspace, spend, credit or usage figure appears in
-them. The repository ships no demo or screenshot-capture script, so there is no
-code path that copies live caches or settings into a temporary directory.
+`preview.png`, `screenshots/settings.png` and `screenshots/bar.png` are composed
+offline from invented data. No real key, account, workspace, spend, credit or
+usage figure appears in them. The repository ships no demo or screenshot-capture
+script, so there is no code path that copies live caches or settings into a
+temporary directory.
 
 ## Supported versions
 

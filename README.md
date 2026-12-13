@@ -10,6 +10,11 @@ for simply stays out of the bar. That is also the default bar order.
 All images in this repository are composed from invented data: no real key,
 account, workspace, spend, credits or usage figure is shown.
 
+Meters are colored by each window's **pace** by default — the share used
+divided by the share of its time gone — so a window that is quietly running
+out turns orange or red before it is nearly full. A switch on the Thresholds
+tab colors by fullness instead.
+
 Agent Meters is the unified successor to three separate widgets — [OpenRouter
 Usage](#predecessors), [OpenCode Go Usage](#predecessors) and [Grok
 Usage](#predecessors) — with Codex, Claude and Antigravity added. The
@@ -31,6 +36,7 @@ individual plugins remain available if you prefer one agent per widget.
 - [Remove](#remove)
 - [Predecessors](#predecessors)
 - [Development](#development)
+- [Marketplace capability notes](#marketplace-capability-notes)
 - [Marketplace facts](#marketplace-facts)
 - [License](#license)
 
@@ -38,19 +44,21 @@ individual plugins remain available if you prefer one agent per widget.
 
 | Agent | Bar | Panel rows |
 | --- | --- | --- |
-| **OpenRouter** | OpenRouter mark + meter, or dollars; with a management key, the credits left and this month's meter | This cycle's spend against the key's own limit, previous cycle, credits, reset; with a management key, every key on the account |
+| **OpenRouter** | OpenRouter mark + meter, or dollars; with a management key, the credits left and this month's meter | This cycle's spend against the key's own limit, previous cycle, credits, reset; with a management key, the top keys by spend |
 | **OpenCode** | OpenCode mark + up to three meters | 5-hour session, weekly, monthly, Console budgets, today's activity |
-| **Grok** | Grok mark + weekly meter | Weekly or monthly plan limit, Grok Bot's separate weekly allowance, this week's local activity |
-| **Codex** | Codex mark + session/weekly meters | Session, weekly, code review, model-scoped allowances, a Business seat's spend cap |
-| **Claude** | Anthropic asterisk + up to three meters | Session (5-hour), weekly (7-day), Fable weekly |
-| **Antigravity** | Antigravity arch + session/weekly meters | Session (5-hour), weekly (7-day), third-party quota buckets when used |
+| **Grok** | Grok mark + plan and Bot meters | Weekly or monthly plan limit, Grok Bot's separate weekly allowance, this week's local activity |
+| **Codex** | Codex mark + up to three meters | Session, weekly, code review, model-scoped allowances, a Business seat's spend cap |
+| **Claude** | Anthropic asterisk + up to three meters | Session (5-hour), weekly (7-day), model-scoped allowances such as Fable weekly, today's activity |
+| **Antigravity** | Antigravity arch + up to three meters | Session (5-hour), weekly (7-day), third-party quota buckets when used |
 
 Every agent gets:
 
 - its mark drawn as a monochrome QML vector, so it follows the theme foreground
   and stays crisp at bar sizes;
-- one meter per limit window, colored by that window's own state;
-- a panel section with percentages, meters, reset countdowns and clocks;
+- one meter per limit window, colored by that window's pace by default (or by
+  how full it is, if you switch pace off), with a caption and tooltip line
+  that say the pace;
+- a panel section with percentages, meters, reset countdowns and captions;
 - an optional local-activity line (today, or this week for Grok);
 - a row in the panel's settings with a show switch, and a drag handle in the
   agent list.
@@ -335,9 +343,11 @@ Schedule and caching:
 - Failed reads back off from **1 minute up to 10 minutes**.
 - The last good result is cached at `~/.cache/agent-meters/usage.json` and
   painted immediately on shell restart; the cache waits out the rest of the
-  refresh interval instead of re-reading.
+  refresh interval instead of re-reading. It also holds each window's length,
+  reading time and the pre-lock pace readings, so pace colors survive a
+  restart; a cache from an older version is upgraded on the next read.
 - One bar surface exists per monitor, but only an elected leader fetches; the
-  others consume the published result.
+  other surfaces paint the same cache when they start.
 - A failed provider keeps its last good numbers and gains an error; a paused or
   expired read keeps previous limits marked stale. One endpoint being down
   never blanks the other agents.
@@ -385,7 +395,8 @@ up to a monthly reset. A Codex seat's spend cap and OpenCode's console budgets
 are monthly; Antigravity quotas read from its model list carry no window, so
 they stay uncolored unless full. The panel's caption and the
 agent tooltip show each window's pace (`pace 140%`, `pace 140% (held)` over the
-last stretch).
+last stretch); a window the source marks as limited says so, and a window with
+no known length says that pace is unavailable.
 
 Both pace thresholds are adjustable (50–400), as are the 15% usage gate and the
 15% hold. `warningColor` and `criticalColor` override the theme; empty values
@@ -420,9 +431,10 @@ omarchy plugin enable crueber.agent-meters --section right --after nino.tailscal
 omarchy bar move crueber.agent-meters --section right --index 0
 ```
 
-Saved changes to the plugin hot-reload. If the bar keeps showing an older
-build — most often after changing `Model.js` or a mark — restart the shell once
-with `omarchy restart shell`.
+Saving a runtime file asks the shell to rescan, but QML/JS modules can stay
+cached. If the bar keeps showing an older build — most often after changing
+`Panel.qml`, `Model.js` or a mark — restart the shell once with
+`omarchy restart shell`.
 
 ### Requirements
 
@@ -452,6 +464,7 @@ No elevated privileges, no extra services and no daemon of its own.
   About); the back arrow returns to the agents.
 - **`r`** — refresh while the panel is open.
 - **Escape** — close the panel (in settings, go back first).
+- **Tab / Shift+Tab** — switch settings tabs while the settings view is open.
 - **Drag the `⠿` grip** — reorder agents.
 - **Settings switches** — show or hide an agent in the bar.
 
@@ -487,6 +500,8 @@ The panel's settings view (the gear in the panel) has five tabs:
 | **Advanced** | The OpenRouter management key and account view (`openrouterKeyRows`, `openrouterAverageMonths`), the optional paths and commands (Grok home, Grok Bot cache, Antigravity home, OpenCode auth file, Node, OpenCode, Codex, Claude), and a cache row (path, clear cache, refresh) |
 | **About** | Plugin name and version, homepage, cache path, license and the read-status line |
 
+![The panel's Thresholds tab: pace mode, the four pace sliders, colors and a live preview](screenshots/settings.png)
+
 The tabs' controls write the same keys to `shell.json` — `barStyle`,
 `refreshIntervalSec`, `showActivity`, `show<Agent>`, `providerOrder`, the
 threshold and color keys, and the OpenRouter account view — so the panel and
@@ -503,8 +518,8 @@ the widget settings UI never drift.
 | `showAntigravity` | `true` | Show Antigravity in the bar and panel |
 | `providerOrder` | `""` | Drag-and-drop order, comma-separated ids; empty uses OpenRouter, OpenCode, Grok, Codex, Claude, Antigravity |
 | `refreshIntervalSec` | `300` | Refresh interval (60–3600) |
-| `warnPercent` | `70` | Warning threshold |
-| `criticalPercent` | `90` | Critical threshold |
+| `warnPercent` | `70` | Static thresholds: warning at this fullness (pace off) |
+| `criticalPercent` | `90` | Static thresholds: critical at this fullness (pace off) |
 | `warningColor` | `#f67400` | Empty keeps the theme foreground |
 | `criticalColor` | `""` | Empty uses the theme urgent color |
 | `nodeCommand` | `""` | Optional path to `node` |
@@ -581,7 +596,7 @@ at once and asks analytics for the new window on the next allowed refresh.
   display (markup and control characters are stripped, and collector stderr is
   scrubbed of key-shaped strings), percentages are clamped to 0–100, and
   response sizes are bounded.
-- The plugin writes nothing outside
+- The plugin keeps nothing outside
   `~/.config/omarchy/plugins/crueber.agent-meters/` and
   `~/.cache/agent-meters/`; bar layout and settings live in `shell.json`,
   managed by Omarchy. The Antigravity fallback runs `agy` in a private,
@@ -673,7 +688,7 @@ rm -rf ~/.cache/agent-meters
 
 The `rm` is optional — it only discards the cached numbers so they do not linger
 on disk. A clone of the repository can be deleted as well. The plugin writes
-nothing else.
+nothing else persistent.
 
 ## Predecessors
 
@@ -707,19 +722,19 @@ node scripts/test-collect.js
 ```
 
 The tests are offline: `test-model.js` covers parsing, window/state math,
-OpenRouter cycle history, ordering, switches and cache round-trips;
-`test-collect.js` drives the collector with fake `opencode`, `claude`,
-`codex` and `secret-tool` binaries, a temporary HOME, and OpenRouter answered by
-`scripts/test-https-stub.js` (preloaded with `node -r`), so CI needs no real
-account and no network.
+pace thresholds and locks, OpenRouter cycle history, ordering, switches and
+cache round-trips; `test-collect.js` drives the collector with fake `opencode`,
+`claude`, `codex` and `secret-tool` binaries, a temporary HOME, and OpenRouter
+answered by `scripts/test-https-stub.js` (preloaded with `node -r`), so CI
+needs no real account and no network.
 
 Layout:
 
 ```text
 manifest.json          plugin id, bar-widget entry point, settings schema
-Panel.qml              bar chips, unified panel, fetch/cache lifecycle
+Panel.qml              bar chips, unified panel, tabbed settings, fetch/cache lifecycle
 ProviderMark.qml       resolves and themes marks/<Provider>Mark.qml
-Model.js               pure parsing, windows, state, cache, poll coordination
+Model.js               pure parsing, windows, pace, state, cache, poll coordination
 marks/                 monochrome vector marks (OpenRouter, OpenCode, Grok, Codex, Claude, Antigravity)
 scripts/collect.js     one collector, six provider sources (direct-first + fallbacks)
 scripts/grok.js        Grok log/session/Bot reader
@@ -754,10 +769,11 @@ This repository ships one installer and no screenshot or demo-capture script.
   `daily-cloudcode-pa.googleapis.com`), always with credentials only in an
   HTTPS `Authorization` header, plus loopback `127.0.0.1` Connect-RPC to a
   running local Antigravity `language_server`.
-- **Previews.** `preview.png` and `screenshots/bar.png` are composed offline
-  from a synthetic fixture. No real key, account, workspace, spend, credits or
-  usage appears. There is no demo or capture script to run, and therefore no
-  temporary copies of live caches or settings.
+- **Previews.** `preview.png`, `screenshots/settings.png` and
+  `screenshots/bar.png` are composed offline from a synthetic fixture. No real
+  key, account, workspace, spend, credits or usage appears. There is no demo or
+  capture script to run, and therefore no temporary copies of live caches or
+  settings.
 
 ## Marketplace facts
 
@@ -772,7 +788,8 @@ This repository ships one installer and no screenshot or demo-capture script.
 - **IPC target:** `agent-meters`
 - **License:** MIT
 - **Source:** https://github.com/crueber/omarchy-plugin-agent-meters
-- **Preview:** `preview.png` (bar and panel) and `screenshots/bar.png`
+- **Preview:** `preview.png` (bar and panel), `screenshots/settings.png`
+  (the tabbed settings view) and `screenshots/bar.png`
 - **Validation:** `./scripts/validate.sh` and `omarchy plugin validate`
 - **Install / remove:** standard `omarchy plugin add` / `omarchy plugin remove`
 

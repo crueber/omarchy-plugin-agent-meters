@@ -6,7 +6,7 @@
   "author": "Chris Rueber",
   "license": "MIT",
   "homepage": "https://github.com/crueber/omarchy-plugin-agent-meters",
-  "description": "One Omarchy bar widget for every AI agent you actually use: OpenRouter, OpenCode, Grok, Codex, Claude and Antigravity, each with its own mark and limit meters. Agents you have no subscription or key for stay out of the bar.",
+  "description": "One Omarchy bar widget for every AI agent you actually use: OpenRouter, OpenCode, Grok, Codex, Claude and Antigravity, each with its own mark, limit meters and pace thresholds. Agents you have no subscription or key for stay out of the bar.",
   "kinds": [
     "bar-widget"
   ],
@@ -15,7 +15,7 @@
   },
   "barWidget": {
     "displayName": "Agent Meters",
-    "description": "Marks and limit meters for the AI agents on this machine; only the ones you actually use are shown.",
+    "description": "Marks, limit meters and pace thresholds for the AI agents on this machine; only the ones you actually use are shown.",
     "category": "AI",
     "aliases": [
       "agent-meters",
