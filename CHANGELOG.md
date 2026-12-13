@@ -33,8 +33,11 @@
   drag order), **Thresholds** (mode, sliders and colors, a live preview),
   **Advanced** (the OpenRouter management key and account view, optional paths
   and commands, cache path, clear cache and refresh) and **About** (version,
-  homepage, cache path, license, read status).
-- **Security hardening.** The Antigravity `agy` fallback runs in a unique
+  homepage, cache path, license, read status). The hero shows a state dot
+  beside its mark when a window is warning or critical.
+- **Security hardening.** The management-key field clears its own text on
+  every exit path (submit, Esc, closing settings, leaving the Advanced tab).
+  The Antigravity `agy` fallback runs in a unique
   private `0700` temporary directory that is removed afterwards, and its memo
   is written atomically with an owner/mode check and never through a symlink.
   Local JSON reads are capped at 1 MiB; labels are stripped of control

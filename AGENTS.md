@@ -99,9 +99,11 @@ sanitized), so the last `paceLockTimePercent` of a window holds its color.
    `OPENROUTER_MANAGEMENT_KEY` from its environment before spawning anything.
    The one input for it is the panel's masked field: it lives only in
    `keyDraft`/`keyProc.pending`, goes to `scripts/set-management-key.sh` on
-   stdin, and is cleared on submit, Esc and process exit. Never put it in a
-   `setting()` key (that flows into `shell.json`), an IPC payload, a command
-   line, the cache or the logs. Do not add a configurable API host or base URL
+   stdin, and is cleared on submit, Esc, leaving the Advanced tab, and process
+   exit (the field's own text is cleared too: typing breaks its binding).
+   Never put it in a `setting()` key (that flows into `shell.json`), an IPC
+   payload, a command line, the cache or the logs. Do not add a configurable
+   API host or base URL
    (that would redirect where keys are sent). Tests stub HTTPS with
    `node -r scripts/test-https-stub.js`, never with a production override.
 2. `available` decides the bar. Do not add a provider that has neither a

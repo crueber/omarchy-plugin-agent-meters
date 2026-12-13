@@ -147,6 +147,8 @@ Panel {
   // Pre-lock readings per window, so the last stretch of a window keeps the
   // color it had just before. Persisted in the usage cache as `paceLocks`.
   property var paceLocks: []
+  // Shell writes waiting for the current one to exit (see runOrderCommand).
+  property var pendingOrderCommands: []
   property string errorText: ""
   property string lastErrorMessage: ""
   property string stderrText: ""
@@ -228,6 +230,7 @@ Panel {
     var updated = Model.updatedText(root.lastFetchMs, root.nowMs)
     if (updated !== "") parts.push(updated)
     if (lastErrorMessage !== "") parts.push(lastErrorMessage)
+    if (dynamicThresholds) parts.push("pace " + paceWarnPercent + "/" + paceCriticalPercent)
     parts.push("local agent records")
     return parts.join(" · ")
   }
@@ -257,15 +260,13 @@ Panel {
     var rule = paceRuleValues
     var week = 7 * 24 * 3600000
     var now = nowMs
-    var resetsAt = now + Math.round(week / 2)
     var paceOpts = Model.paceNormalize({ rule: rule, now: now, locks: [] }, now)
-    var shares = [
-      Math.max(rule.ignoreUsage, 25),
-      Math.min(99, Math.round(rule.warn / 2)),
-      Math.min(99, Math.round(rule.critical / 2))
-    ]
-    for (var j = 0; j < shares.length; j++) {
-      var used = shares[j]
+    // Place each sample in time so its pace lands on the configured level:
+    // ordinary use, then the warning pace, then the critical pace. Using half
+    // the target (capped at 50%) keeps a 200–400 threshold reachable.
+    function add(used, targetPace) {
+      var elapsed = Math.min(0.95, Math.max(0.05, used / targetPace))
+      var resetsAt = now + Math.round(week * (1 - elapsed))
       var result = Model.paceEvaluate({
         providerId: "claude",
         key: "preview",
@@ -285,6 +286,9 @@ Panel {
         paceText: paceValue === null ? "" : "pace " + Model.percentText(Math.round(paceValue), 9999)
       })
     }
+    add(10, 20)
+    add(Math.min(50, Math.round(rule.warn / 2)), rule.warn)
+    add(Math.min(50, Math.round(rule.critical / 2)), rule.critical)
     return out
   }
 
@@ -303,6 +307,29 @@ Panel {
     return "show" + id.charAt(0).toUpperCase() + id.slice(1)
   }
 
+  // Serialize shell writes. `omarchy bar set` runs one Process at a time; a
+  // second click while one is running would otherwise replace the command and
+  // silently lose the first write.
+  function runOrderCommand(command) {
+    if (orderProc.running) {
+      var pending = root.pendingOrderCommands.slice()
+      pending.push(command)
+      root.pendingOrderCommands = pending
+      return
+    }
+    orderProc.command = command
+    orderProc.running = true
+  }
+
+  function runNextOrderCommand() {
+    if (root.pendingOrderCommands.length === 0) return
+    var pending = root.pendingOrderCommands.slice()
+    var command = pending.shift()
+    root.pendingOrderCommands = pending
+    orderProc.command = command
+    orderProc.running = true
+  }
+
   // Flip one agent in the bar and persist the same setting the widget's
   // schema exposes, so the switch and the settings page stay in step.
   function setShown(id, shown) {
@@ -311,10 +338,9 @@ Panel {
     for (var key in visibility) next[key] = visibility[key]
     next[id] = shown
     root.visibility = next
-    orderProc.command = ["/bin/sh", "-lc",
+    root.runOrderCommand(["/bin/sh", "-lc",
       "omarchy bar set " + Model.shellQuote(root.moduleName) + " " + Model.shellQuote(showKey(id))
-      + (shown ? " true" : " false") + " --json"]
-    orderProc.running = true
+      + (shown ? " true" : " false") + " --json"])
   }
 
   // Change one setting in the panel immediately, without writing shell.json.
@@ -333,10 +359,9 @@ Panel {
     var value = settings ? settings[name] : undefined
     if (value === undefined || value === null) return
     var structured = typeof value === "number" || typeof value === "boolean"
-    orderProc.command = ["/bin/sh", "-lc",
+    root.runOrderCommand(["/bin/sh", "-lc",
       "omarchy bar set " + Model.shellQuote(root.moduleName) + " " + Model.shellQuote(name)
-      + " " + Model.shellQuote(String(value)) + (structured ? " --json" : "")]
-    orderProc.running = true
+      + " " + Model.shellQuote(String(value)) + (structured ? " --json" : "")])
   }
 
   function saveSetting(name, value) {
@@ -355,9 +380,8 @@ Panel {
 
   function saveProviderOrder(order) {
     root.providerOrder = order.join(",")
-    orderProc.command = ["/bin/sh", "-lc",
-      "omarchy bar set " + Model.shellQuote(root.moduleName) + " providerOrder " + Model.shellQuote(root.providerOrder)]
-    orderProc.running = true
+    root.runOrderCommand(["/bin/sh", "-lc",
+      "omarchy bar set " + Model.shellQuote(root.moduleName) + " providerOrder " + Model.shellQuote(root.providerOrder)])
   }
 
   // The saved order padded with every known agent, so agents that are hidden
@@ -394,11 +418,18 @@ Panel {
     saveProviderOrder(Model.reorderInsert(providerOrder, ids, id, insertIndex))
   }
 
+  // The sections' y is relative to their own Column, while the drag pointer
+  // and the drop line live in panelColumn/panelFlick coordinates.
+  function sectionTop() {
+    return providerListColumn ? providerListColumn.y : 0
+  }
+
   function dropIndexAt(y) {
     var count = sectionsRepeater ? sectionsRepeater.count : 0
+    var top = root.sectionTop()
     for (var i = 0; i < count; i++) {
       var item = sectionsRepeater.itemAt(i)
-      if (item && y < item.y + item.height / 2) return i
+      if (item && y < top + item.y + item.height / 2) return i
     }
     return count
   }
@@ -406,12 +437,13 @@ Panel {
   function dropLineY() {
     var count = sectionsRepeater ? sectionsRepeater.count : 0
     if (count === 0) return 0
+    var top = root.sectionTop()
     if (dropIndex >= count) {
       var last = sectionsRepeater.itemAt(count - 1)
-      return last ? last.y + last.height + Style.space(3) : 0
+      return last ? top + last.y + last.height + Style.space(3) : 0
     }
     var item = sectionsRepeater.itemAt(Math.max(0, dropIndex))
-    return item ? item.y - Style.space(3) : 0
+    return item ? top + item.y - Style.space(3) : 0
   }
 
   function providerName(id) {
@@ -481,6 +513,7 @@ Panel {
   function syncPaceLocks() {
     var now = Date.now()
     root.paceLocks = Model.updatePaceLocks(root.paceLocks, root.providers, root.history, {
+      averageMonths: root.openrouterAverageMonths,
       pace: Model.paceNormalize({ rule: root.paceRuleValues, now: now }, now)
     })
   }
@@ -488,6 +521,10 @@ Panel {
   function loadCache(raw) {
     var cached = Model.parseCache(raw, Date.now())
     if (!cached) return
+    // A cache written before 1.4 carries no window lengths (and no locks), so
+    // pace has nothing to work with until the next read. Read once now rather
+    // than leave the bar uncolored for up to five minutes.
+    var needsPaceRead = root.dynamicThresholds && raw.indexOf('"windowMs"') < 0
     root.lastFetchMs = Math.max(root.lastFetchMs, cached.fetchedAt)
     root.lastAttemptMs = Math.max(root.lastAttemptMs, cached.attemptedAt)
     root.fetchFailures = Math.max(root.fetchFailures, cached.failures)
@@ -500,6 +537,7 @@ Panel {
       root.errorText = cached.error
       root.nowMs = Date.now()
       root.syncPaceLocks()
+      if (needsPaceRead && root.pollLeader && !fetchProc.running) root.requestFetch("auto")
     } else if (cached.error !== "") {
       root.lastErrorMessage = cached.error
       root.errorText = cached.error
@@ -589,20 +627,27 @@ Panel {
     return key.length >= 16 && key.length <= 512 && /^[A-Za-z0-9._~+\/=:-]+$/.test(key)
   }
 
+  // The field's own text is not bound back to keyDraft (typing breaks the
+  // binding), so every close path must clear the field explicitly: the key
+  // must not survive in a hidden TextField.
+  function clearKeyField() {
+    root.keyDraft = ""
+    root.keyRevealed = false
+    keyField.text = ""
+  }
+
   function beginKeyEdit() {
     if (root.keyBusy || root.keyFromEnv) return
     root.settingsOpen = true
-    root.keyDraft = ""
+    root.clearKeyField()
     root.keyMessage = ""
-    root.keyRevealed = false
     root.keyEditing = true
   }
 
   function cancelKeyEdit() {
     root.keyEditing = false
-    root.keyDraft = ""
+    root.clearKeyField()
     root.keyMessage = ""
-    root.keyRevealed = false
   }
 
   // The key goes to the helper on stdin, never on its command line. The draft
@@ -615,9 +660,8 @@ Panel {
       return
     }
     root.keyEditing = false
-    root.keyRevealed = false
+    root.clearKeyField()
     root.keyMessage = ""
-    root.keyDraft = ""
     keyProc.pending = key
     root.keyPhase = "storing"
     keyProc.running = true
@@ -626,9 +670,8 @@ Panel {
   function removeKey() {
     if (root.keyBusy || !root.keyStored) return
     root.keyEditing = false
-    root.keyDraft = ""
+    root.clearKeyField()
     root.keyMessage = ""
-    root.keyRevealed = false
     root.keyPhase = "removing"
     removeKeyProc.running = true
   }
@@ -764,7 +807,8 @@ Panel {
   Process {
     id: orderProc
     onExited: function(exitCode) {
-      if (exitCode !== 0) root.errorText = "Could not save the agent order"
+      if (exitCode !== 0) root.errorText = "Could not save the setting"
+      Qt.callLater(function() { root.runNextOrderCommand() })
     }
   }
 
@@ -1188,12 +1232,30 @@ Panel {
             fontFamily: root.fontFamily
 
             iconComponent: Component {
-              Text {
-                text: "󰚩"
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.display
-                renderType: Text.NativeRendering
+              Row {
+                spacing: Style.space(5)
+
+                Text {
+                  text: "󰚩"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.display
+                  renderType: Text.NativeRendering
+                }
+
+                // The hero's percentage has no colour of its own in the shared
+                // PanelHero, so show the worst window's state beside the mark.
+                Rectangle {
+                  readonly property string heroState: Model.heroState(
+                    root.visibleProviders, root.history, root.warnPercent,
+                    root.criticalPercent, root.orOptions)
+                  visible: !root.settingsOpen && heroState !== "normal"
+                  width: Style.space(7)
+                  height: width
+                  radius: width / 2
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: root.stateColor(heroState)
+                }
               }
             }
 
@@ -1291,6 +1353,7 @@ Panel {
           }
 
           Column {
+            id: providerListColumn
             width: parent.width
             spacing: Style.space(12)
             visible: !root.settingsOpen
@@ -1735,7 +1798,7 @@ Panel {
                 }
 
                 SettingsCaption {
-                  text: "Pace is the share of a window used divided by the share of its time gone: at 100% the window runs out exactly when it resets. Nothing is colored until the first share is used, and over the last stretch of a window the color from just before it holds. A full or limited window is always critical."
+                  text: "Pace is the share of a window used divided by the share of its time gone: at 100% the window runs out exactly when it resets. Nothing is colored until the first share is used, and over the last stretch of a window the color from just before it holds. A full or limited window is always critical; a window whose length or reset is unknown stays uncolored."
                 }
               }
 
@@ -1754,19 +1817,19 @@ Panel {
                 spacing: Style.space(6)
 
                 Text {
+                  id: warningColorLabel
                   textFormat: Text.PlainText
-                  width: Style.space(100)
+                  width: implicitWidth
                   anchors.verticalCenter: parent.verticalCenter
                   text: "Warning color"
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
-                  elide: Text.ElideRight
                 }
 
                 TextField {
                   id: warningColorField
-                  width: Math.max(0, parent.width - Style.space(100) - warningSwatch.width - parent.spacing * 2)
+                  width: Math.max(0, parent.width - warningColorLabel.width - warningSwatch.width - parent.spacing * 2)
                   anchors.verticalCenter: parent.verticalCenter
                   text: root.warningColor
                   placeholderText: "theme"
@@ -1804,19 +1867,19 @@ Panel {
                 spacing: Style.space(6)
 
                 Text {
+                  id: criticalColorLabel
                   textFormat: Text.PlainText
-                  width: Style.space(100)
+                  width: implicitWidth
                   anchors.verticalCenter: parent.verticalCenter
                   text: "Critical color"
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
-                  elide: Text.ElideRight
                 }
 
                 TextField {
                   id: criticalColorField
-                  width: Math.max(0, parent.width - Style.space(100) - criticalSwatch.width - parent.spacing * 2)
+                  width: Math.max(0, parent.width - criticalColorLabel.width - criticalSwatch.width - parent.spacing * 2)
                   anchors.verticalCenter: parent.verticalCenter
                   text: root.criticalColor
                   placeholderText: "theme"
@@ -1903,7 +1966,7 @@ Panel {
 
               SettingsCaption {
                 text: root.dynamicThresholds
-                  ? "Sample windows halfway through their time, so each pace is twice the share used."
+                  ? "Sample windows placed in time to reach the warning and critical paces; the first is ordinary use."
                   : "The warning and critical levels, in their configured colors."
               }
             }
@@ -2780,19 +2843,6 @@ Panel {
           }
         }
       }
-    }
-
-    Text {
-      textFormat: Text.PlainText
-      width: parent.width
-      visible: root.dynamicThresholds && section.provider !== null && sectionWindows().length > 0
-      text: "Pace · warning at " + root.paceWarnPercent + "% · critical at "
-        + root.paceCriticalPercent + "% · ignore the first "
-        + root.paceIgnoreUsagePercent + "% used"
-      color: root.dim
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-      wrapMode: Text.WordWrap
     }
 
     Row {
