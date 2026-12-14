@@ -166,7 +166,7 @@ function run(options) {
     STUB_NOW: String(opts.now || NOW)
   })
   const args = ['-r', path.join(repo, 'scripts/test-https-stub.js'), path.join(repo, 'scripts/collect.js'),
-    '--opencode', opencode, '--claude', claude, '--codex', codex,
+    '--opencode', opencode, '--claude', claude, '--codex', opts.codex || codex,
     '--grok-home', opts.grokHome || grokHome, '--bot-home', opts.botHome || emptyBot,
     '--antigravity-home', opts.antigravityHome || emptyAntigravity].concat(opts.args || [])
   const output = execFileSync(process.execPath, args, { encoding: 'utf8', env: env, timeout: 30000 })
@@ -282,7 +282,7 @@ try {
 
     assert.ok(byId.codex, 'codex provider present')
     assert.strictEqual(byId.codex.available, true)
-    assert.strictEqual(byId.codex.tier, 'Plus')
+    assert.strictEqual(byId.codex.tier, 'Plus · shared with ChatGPT')
     assert.strictEqual(byId.codex.limits.length, 4)
     assert.strictEqual(byId.codex.limits[0].key, 'session')
     assert.strictEqual(byId.codex.limits[0].percent, 25)
@@ -685,7 +685,7 @@ try {
       }
     })
     assert.strictEqual(r.byId.codex.source, 'codex-direct')
-    assert.strictEqual(r.byId.codex.tier, 'Plus')
+    assert.strictEqual(r.byId.codex.tier, 'Plus · shared with ChatGPT')
     assert.deepStrictEqual(r.byId.codex.limits.map(function(l) { return l.key }), ['session', 'weekly', 'scoped-weekly', 'scoped-review'])
     assert.strictEqual(r.byId.codex.limits[0].detail, 'Session (5-hour)')
     assert.strictEqual(r.byId.codex.limits[1].detail, 'Weekly (7-day)')
@@ -714,7 +714,7 @@ try {
     })
     const spendLimit = spend.byId.codex.limits.filter(function(l) { return l.detail === 'Spend limit' })[0]
     assert.ok(spendLimit, 'a Business seat spend cap is a limit')
-    assert.strictEqual(spend.byId.codex.tier, 'Business')
+    assert.strictEqual(spend.byId.codex.tier, 'Business · shared with ChatGPT')
     assert.strictEqual(spendLimit.resetsAt, Date.UTC(2026, 11, 1))
     assert.strictEqual(spendLimit.windowMs, 30 * DAY_MS, 'monthly: the month to its reset (Nov 1 → Dec 1)')
 
@@ -738,6 +738,53 @@ try {
     const envToken = run({ env: { CODEX_HOME: codexDir, CODEX_ACCESS_TOKEN: 'codex-env-token-0001' }, routes: {} })
     assert.strictEqual(envToken.byId.codex.source, 'omarchy-agent-usage')
     assert.strictEqual(envToken.calls.length, 0, 'a token in the environment still disables the direct read')
+  })
+
+  test('Codex shared ChatGPT allowance: weekly-only plans, a monthly Free window, /status window names', function() {
+    const codexDir = path.join(tmp, 'codex-shared')
+    fs.mkdirSync(codexDir, { recursive: true })
+    const p = Buffer.from(JSON.stringify({ exp: Math.floor((NOW + 3600000) / 1000) })).toString('base64url')
+    fs.writeFileSync(path.join(codexDir, 'auth.json'), JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: { access_token: 'eyJhbGciOiJSUzI1NiJ9.' + p + '.sig', account_id: 'acct_demo' }
+    }))
+    const whamUrl = 'GET https://chatgpt.com/backend-api/wham/usage'
+    const reset = Math.floor(Date.UTC(2026, 10, 20) / 1000)
+    const win = function(used, seconds) { return { used_percent: used, limit_window_seconds: seconds, reset_at: reset } }
+    const read = function(body) {
+      return run({ env: { CODEX_HOME: codexDir }, routes: { [whamUrl]: { status: 200, body: body } } }).byId.codex
+    }
+    const cases = [
+      ['weekly only (Pro)', { plan_type: 'pro', rate_limit: { primary_window: win(37, 604800), secondary_window: null }, code_review_rate_limit: null },
+        ['weekly'], ['Weekly (7-day)'], ['7d'], [WEEK_MS], 'Pro 200 · shared with ChatGPT'],
+      ['weekly in secondary (Business Premium)', { plan_type: 'self_serve_business_prolite', rate_limit: { primary_window: null, secondary_window: win(44, 604800) } },
+        ['weekly'], ['Weekly (7-day)'], ['7d'], [WEEK_MS], 'Business Premium · shared with ChatGPT'],
+      ['monthly (Free)', { plan_type: 'free', rate_limit: { primary_window: win(12, 2592000), secondary_window: null } },
+        ['monthly'], ['Monthly'], ['1m'], [30 * DAY_MS], 'Free'],
+      ['daily, annual, ±5% session', { plan_type: 'sci', rate_limit: { primary_window: win(5, 86400), secondary_window: win(30, 31536000) },
+        additional_rate_limits: [{ limit_name: 'o3', metered_feature: 'codex_o3', rate_limit: { primary_window: win(20, 17400) } }] },
+        ['daily', 'annual', 'scoped-session'], ['Daily', 'Annual', 'o3 Session'], ['1d', '1y', '5h'], [DAY_MS, 365 * DAY_MS, 290 * 60000], 'Academic Researchers']
+    ]
+    for (const c of cases) {
+      const codex = read(c[1])
+      assert.strictEqual(codex.source, 'codex-direct', c[0] + ': direct')
+      assert.deepStrictEqual(codex.limits.map(function(l) { return l.key }), c[2], c[0] + ': keys')
+      assert.deepStrictEqual(codex.limits.map(function(l) { return l.detail }), c[3], c[0] + ': labels')
+      assert.deepStrictEqual(codex.limits.map(function(l) { return l.short }), c[4], c[0] + ': shorts')
+      assert.deepStrictEqual(codex.limits.map(function(l) { return l.windowMs }), c[5], c[0] + ': window lengths')
+      assert.strictEqual(codex.tier, c[6], c[0] + ': tier')
+    }
+
+    // Omarchy's record: "720h window" is Monthly, and its plan name gets the note.
+    const omarchy = script('codex-monthly', `
+cat <<'JSON'
+{"tierLabel":"Pro 200","usageStatusText":"","authHelpText":"","limits":[{"label":"720h window","percent":0.12,"resetsAt":"2026-11-20T00:00:00Z"}]}
+JSON`)
+    const fallback = run({ codex: omarchy, routes: {} }).byId.codex
+    assert.strictEqual(fallback.source, 'omarchy-agent-usage')
+    assert.deepStrictEqual(fallback.limits.map(function(l) { return l.key }), ['monthly'])
+    assert.deepStrictEqual(fallback.limits.map(function(l) { return l.detail }), ['Monthly'])
+    assert.strictEqual(fallback.tier, 'Pro 200 · shared with ChatGPT')
   })
 
   test('Grok direct-first reads cli-chat-proxy.grok.com and borrows tier/version from the log', function() {

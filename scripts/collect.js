@@ -345,7 +345,7 @@ function collectClaude() {
 // renewed). Falls back to Omarchy's `omarchy-agent-usage-codex --limits-only`
 // (app-server RPC) and `~/.local/state/omarchy/agents/usage/codex.json`.
 const CODEX_USAGE_ENDPOINT = 'https://chatgpt.com/backend-api/wham/usage'
-const CODEX_BASE_ORDER = { session: 0, weekly: 1, review: 2, spend: 3, monthly: 4, other: 5 }
+const CODEX_BASE_ORDER = { session: 0, daily: 1, weekly: 2, review: 3, spend: 4, monthly: 5, annual: 6, other: 7 }
 const CODEX_PLAN_NAMES = {
   free: 'Free',
   go: 'Go',
@@ -363,13 +363,44 @@ const CODEX_PLAN_NAMES = {
   enterprise: 'Enterprise',
   edu: 'Edu',
   edu_plus: 'Edu Plus',
-  edu_pro: 'Edu Pro'
+  edu_pro: 'Edu Pro',
+  hc_consumption: 'Enterprise',
+  hc: 'Enterprise',
+  law: 'Enterprise',
+  finserv: 'Enterprise',
+  education: 'Edu',
+  sci: 'Academic Researchers',
+  sci_plus: 'Academic Researchers Plus'
 }
+
+// The plans whose allowance ChatGPT and Codex share since December 2026
+// (OpenAI help article 20001625: Plus, Pro and Business). The usage response
+// carries no flag for it, so the plan decides.
+const CODEX_SHARED_PLANS = ['plus', 'pro', 'prolite', 'promax', 'team',
+  'self_serve_business_usage_based', 'self_serve_business_prolite']
+const CODEX_SHARED_NOTE = 'shared with ChatGPT'
+// The same plans by the names Omarchy's collector gives them (its tierLabel).
+const CODEX_SHARED_PLAN_NAMES = CODEX_SHARED_PLANS.map(function(plan) { return CODEX_PLAN_NAMES[plan] })
 
 function codexPlanName(plan) {
   const key = String(plan || '')
   if (!key) return ''
   return CODEX_PLAN_NAMES[key] || key.replace(/_/g, ' ')
+}
+
+function codexSharedTier(name) {
+  return name ? name + ' · ' + CODEX_SHARED_NOTE : name
+}
+
+// The tier: the plan, plus the shared-allowance note where it applies.
+function codexTierName(plan) {
+  const name = codexPlanName(plan)
+  return CODEX_SHARED_PLANS.indexOf(String(plan || '')) >= 0 ? codexSharedTier(name) : name
+}
+
+// Omarchy's record names the plan already (tierLabel).
+function codexTierFromLabel(label) {
+  return CODEX_SHARED_PLAN_NAMES.indexOf(label) >= 0 ? codexSharedTier(label) : label
 }
 
 function codexHome() {
@@ -498,10 +529,7 @@ function codexLimitWindow(window) {
   const used = number(window.usedPercent)
   if (used === null) return null
   const mins = number(window.windowDurationMins) || 0
-  let label = 'Limit'
-  if (mins === 10080) label = 'Weekly (7-day)'
-  else if (mins !== 0 && mins % 60 === 0) label = Math.round(mins / 60) + 'h window'
-  else if (mins !== 0) label = (mins === Math.round(mins) ? String(Math.round(mins)) : String(mins)) + 'm window'
+  const label = codexSpanLabel(codexWindowSpan(mins)) || codexFallbackLabel(mins)
   const reset = number(window.resetsAt) || 0
   return {
     limit: {
@@ -515,7 +543,40 @@ function codexLimitWindow(window) {
   }
 }
 
+// The window lengths Codex's own /status names (get_limits_duration in
+// codex-rs): 5 hours, a day, a week, 30 days and 365 days, each within 5%.
+function codexWindowSpan(minutes) {
+  const near = function(expected) { return minutes >= expected * 0.95 && minutes <= expected * 1.05 }
+  const day = 24 * 60
+  if (near(5 * 60)) return 'session'
+  if (near(day)) return 'daily'
+  if (near(7 * day)) return 'weekly'
+  if (near(30 * day)) return 'monthly'
+  if (near(365 * day)) return 'annual'
+  return ''
+}
+
+function codexSpanLabel(span) {
+  return { session: '5h window', daily: 'Daily', weekly: 'Weekly (7-day)', monthly: 'Monthly', annual: 'Annual' }[span] || ''
+}
+
+// A window of no named length: its hours or minutes.
+function codexFallbackLabel(mins) {
+  if (mins !== 0 && mins % 60 === 0) return Math.round(mins / 60) + 'h window'
+  if (mins !== 0) return (mins === Math.round(mins) ? String(Math.round(mins)) : String(mins)) + 'm window'
+  return 'Limit'
+}
+
+// Omarchy's collector labels every length but a week "<hours>h window"; name
+// it as the direct read does ("720h window" is Monthly).
+function codexNamedLabel(label) {
+  const m = /^(\d+)h window$/.exec(String(label || ''))
+  return m ? (codexSpanLabel(codexWindowSpan(Number(m[1]) * 60)) || label) : label
+}
+
 function codexWindowTitle(minutes) {
+  const span = codexWindowSpan(minutes)
+  if (span) return { session: 'Session', daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly', annual: 'Annual' }[span]
   if (minutes >= 28 * 24 * 60) return 'Monthly'
   if (minutes >= 24 * 60) return 'Weekly'
   if (minutes > 0) return 'Session'
@@ -579,8 +640,10 @@ function codexBase(title) {
   if (lower.indexOf('review') >= 0) return 'review'
   if (lower.indexOf('session') >= 0 || lower.indexOf('5-hour') >= 0 ||
       lower.indexOf('5h') >= 0 || lower.indexOf('hour window') >= 0) return 'session'
+  if (lower.indexOf('daily') >= 0) return 'daily'
   if (lower.indexOf('week') >= 0 || lower.indexOf('7-day') >= 0) return 'weekly'
   if (lower.indexOf('month') >= 0) return 'monthly'
+  if (lower.indexOf('annual') >= 0) return 'annual'
   if (lower.indexOf('spend') >= 0) return 'spend'
   return 'other'
 }
@@ -590,8 +653,10 @@ function codexLimit(entry, scale) {
   const base = codexBase(label)
   const scoped = typeof (entry && entry.title) === 'string' && entry.title.trim() !== ''
   const short = base === 'session' ? '5h'
+    : base === 'daily' ? '1d'
     : base === 'weekly' ? '7d'
       : base === 'monthly' ? '1m'
+      : base === 'annual' ? '1y'
         : base === 'review' ? 'rev'
           : base === 'spend' ? '$'
             : (label.slice(0, 6) || 'limit')
@@ -634,7 +699,7 @@ function codexProviderFromUsage(doc, record) {
     id: 'codex',
     name: 'Codex',
     available: true,
-    tier: plain(codexPlanName(nonEmpty(doc.plan_type)), 60),
+    tier: plain(codexTierName(nonEmpty(doc.plan_type)), 60),
     status: '',
     hint: '',
     error: '',
@@ -692,6 +757,7 @@ async function collectCodex() {
   const scale = list.some(function(entry) { return (number(entry && entry.percent) || 0) > 1.5 }) ? 1 : 100
   const limits = list
     .filter(function(entry) { return entry && number(entry.percent) !== null })
+    .map(function(entry) { return Object.assign({}, entry, { label: codexNamedLabel(entry.label) }) })
     .map(function(entry, idx) { return { idx: idx, limit: codexLimit(entry, scale) } })
     .sort(function(a, b) {
       const ra = codexRank(a.limit.key), rb = codexRank(b.limit.key)
@@ -699,7 +765,7 @@ async function collectCodex() {
     })
     .map(function(item) { return item.limit })
 
-  provider.tier = plain(record.tierLabel, 60)
+  provider.tier = plain(codexTierFromLabel(plain(record.tierLabel, 60)), 60)
   provider.status = plain(record.usageStatusText, 120)
   provider.hint = plain(record.authHelpText, 240)
   provider.limits = limits

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Codex and ChatGPT share one allowance.** Since December 2026, OpenAI
+  counts ChatGPT and Codex use against the same limits on Plus, Pro and
+  Business. On those plans the Codex row now reads *Plus · shared with
+  ChatGPT*, from the direct read and from Omarchy's record alike, and a
+  weekly-only plan (Pro, Business Premium) shows just its weekly meter.
+- Codex windows are named by their length, as Codex's own `/status` names
+  them: a 30-day window (seen on a Free account) is **Monthly** instead of *720h window*, and
+  daily and annual windows get their own names.
+- Codex recognizes more plans: the Enterprise variants `hc_consumption`, `law`
+  and `finserv`, and Academic Researchers (`sci`, `sci_plus`).
+
 ## 1.4.0 — 2026-12-13
 
 - **Dynamic thresholds.** The panel's Thresholds tab can now color every window

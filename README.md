@@ -47,7 +47,7 @@ individual plugins remain available if you prefer one agent per widget.
 | **OpenRouter** | OpenRouter mark + meter, or dollars; with a management key, the credits left and this month's meter | This cycle's spend against the key's own limit, previous cycle, credits, reset; with a management key, the top keys by spend |
 | **OpenCode** | OpenCode mark + up to three meters | 5-hour session, weekly, monthly, Console budgets, today's activity |
 | **Grok** | Grok mark + plan and Bot meters | Weekly or monthly plan limit, Grok Bot's separate weekly allowance, this week's local activity |
-| **Codex** | Codex mark + up to three meters | Session, weekly, code review, model-scoped allowances, a Business seat's spend cap |
+| **Codex** | Codex mark + up to three meters | Session, weekly (shared with ChatGPT on Plus, Pro and Business), monthly, code review, model-scoped allowances, a Business seat's spend cap |
 | **Claude** | Anthropic asterisk + up to three meters | Session (5-hour), weekly (7-day), model-scoped allowances such as Fable weekly, today's activity |
 | **Antigravity** | Antigravity arch + up to three meters | Session (5-hour), weekly (7-day), third-party quota buckets when used |
 
@@ -82,7 +82,10 @@ says. The bar only draws the agents that pass:
 - **Grok** — appears when Grok's local billing snapshot has a weekly reading,
   or when only the Grok Bot desktop app has a reading.
 - **Codex** — appears when Codex CLI is signed in to a plan with rate limits.
-  An API-key sign-in has no plan limits and stays out of the bar.
+  An API-key sign-in has no plan limits and stays out of the bar. Since
+  December 2026, Plus, Pro and Business share one allowance between ChatGPT
+  and Codex, so on those plans the meters count ChatGPT use too and the plan
+  reads *Plus · shared with ChatGPT*.
 - **Claude** — appears when Claude Code has a plan or limits. An expired
   sign-in still appears, labeled *Sign-in expired*, with the collector's hint
   to run `claude auth login`.
@@ -270,11 +273,19 @@ renewed). When that cannot be used, it falls back to Omarchy's
 `omarchy-agent-usage-codex --limits-only` (Codex app-server RPC). Both paths
 produce the same rows:
 
-- the general **session** and **weekly** windows;
+- the general windows, named by length as Codex's `/status` names them (each
+  within 5%): **session** (5 hours), **daily**, **weekly**, **monthly** (30 days)
+  and **annual**; Omarchy's `720h window` is read as Monthly. Any of them may be
+  missing: Pro and Business Premium have a weekly window only, and a Free
+  account has been seen with a single monthly one;
 - **code-review** windows when the account has them;
 - a **model's own allowance**, titled with its model (`o3 Weekly`), kept as a
   separate row;
-- a Business seat's **spend cap** when that is what the service reports.
+- a Business seat's **spend cap** when that is what the service reports;
+- the plan, followed by *shared with ChatGPT* on the plans whose allowance
+  ChatGPT and Codex share (Plus, Pro and Business, per OpenAI's
+  [shared usage limits](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)).
+  The usage response carries no flag for this, so the plan decides.
 
 An API-key sign-in has no plan limits and stays out of the bar. Run
 `codex login` to use a subscription plan.

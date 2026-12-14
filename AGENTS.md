@@ -54,11 +54,20 @@ collector scales a payload whose values are all ≤ 1.5 by 100. The labels map
 to keys `session`, `weekly`, `fable`, `monthly`; the Fable row is the scoped
 allowance that only Fable spends against.
 
-Codex comes from its app-server RPC: general windows are `5h window` and
-`Weekly (7-day)`, a Business seat can report `Spend limit`, and a model's own
-allowance carries its name in `title` (`o3 Weekly`), which maps to a
-`scoped-` key. `CODEX_BASE_ORDER` sorts general session/weekly/review before
-the scoped windows. An API-key sign-in has no plan limits and stays hidden.
+Codex comes from its app-server RPC: a window's length names it as Codex's
+`/status` does (`codexWindowSpan`, ±5%: 5 h, day, week, 30 days, 365 days →
+`session`, `daily`, `weekly`, `monthly`, `annual`; others `Nh window`, and
+Omarchy's `Nh window` labels are renamed the same way by `codexNamedLabel`).
+A Business seat can report `Spend limit`, and a model's own allowance carries
+its name in `title` (`o3 Weekly`), which maps to a `scoped-` key.
+`CODEX_BASE_ORDER` sorts the general windows and review before the scoped
+ones. Any window may be absent (Pro and Business Premium: weekly only; a Free
+account was seen with one monthly window). The tier is `codexTierName` (direct) or `codexTierFromLabel`
+(Omarchy's `tierLabel`): the plan plus ` · shared with ChatGPT` for
+`CODEX_SHARED_PLANS` (Plus, Pro, Business), whose allowance ChatGPT and Codex
+share since December 2026; the wire has no flag for it. The Agentic Apple's
+`Codex.swift` mirrors this exactly. An API-key sign-in has no plan limits and
+stays hidden.
 
 ## Pace
 
