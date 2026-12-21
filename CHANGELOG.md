@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Grok's latest unified-billing usage bar.** The collector now reads the
+  current Grok billing shape: the credits endpoint's included-usage window
+  (`Weekly` or `Monthly`, or absent on a unified-billing account) plus the
+  unified account's monthly included quota from `GET /v1/billing`
+  (`monthlyLimit` / `used` / `billingPeriodEnd`). An account with only the
+  monthly quota shows just that one **Monthly limit** bar; a grandfathered
+  weekly account keeps its **Weekly limit** bar; an account that carries both
+  shows both side by side. A unified account with no monthly quota yet stays
+  on its 0% weekly window, and Omarchy's record maps `Monthly` and `Weekly`
+  labels without inventing a second bar. A fresh Grok Bot reading supersedes
+  an expired, stale CLI plan window instead of showing both.
+
 ## 1.5.0 — 2026-12-20
 
 - **Claude asks Anthropic directly first.** The collector reads Claude Code's

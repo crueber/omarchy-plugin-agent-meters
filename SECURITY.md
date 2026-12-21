@@ -78,7 +78,9 @@ default port 443, no userinfo, no redirects) and refused for any other host:
 - `https://chatgpt.com`: `GET /backend-api/wham/usage` (Codex direct read with
   the saved ChatGPT access token).
 - `https://cli-chat-proxy.grok.com`: `GET /v1/billing?format=credits` (Grok
-  direct read with the saved CLI token).
+  direct read with the saved CLI token for the current period's included
+  usage), and `GET /v1/billing` for a unified-billing account's monthly included
+  quota.
 - `https://opencode.ai`: `GET /zen/go/v1/usage` and
   `GET /console/api/policies/current-budgets` (OpenCode direct read with the
   saved sign-in; any non-`opencode.ai` server address in `opencode.db` is

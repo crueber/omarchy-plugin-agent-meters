@@ -46,7 +46,7 @@ individual plugins remain available if you prefer one agent per widget.
 | --- | --- | --- |
 | **OpenRouter** | OpenRouter mark + meter, or dollars; with a management key, the credits left and this month's meter | This cycle's spend against the key's own limit, previous cycle, credits, reset; with a management key, the top keys by spend |
 | **OpenCode** | OpenCode mark + up to three meters | 5-hour session, weekly, monthly, Console budgets, today's activity |
-| **Grok** | Grok mark + plan and Bot meters | Weekly or monthly plan limit, Grok Bot's separate weekly allowance, this week's local activity |
+| **Grok** | Grok mark + plan and Bot meters | Weekly or monthly plan limit (only the windows the account has), Grok Bot's separate weekly allowance, this week's local activity |
 | **Codex** | Codex mark + up to three meters | Session, weekly (shared with ChatGPT on Plus, Pro and Business), monthly, code review, model-scoped allowances, a Business seat's spend cap |
 | **Claude** | Anthropic asterisk + up to three meters | Session (5-hour), weekly (7-day), any model-scoped allowance (such as Fable weekly), today's activity |
 | **Antigravity** | Antigravity arch + up to three meters | Session (5-hour), weekly (7-day), third-party quota buckets when used |
@@ -79,8 +79,9 @@ says. The bar only draws the agents that pass:
   widget.
 - **OpenCode** — appears when the installed `opencode` answers with a Go
   allowance.
-- **Grok** — appears when Grok's local billing snapshot has a weekly reading,
-  or when only the Grok Bot desktop app has a reading.
+- **Grok** — appears when Grok's billing service or local snapshot has a
+  weekly or monthly reading, or when only the Grok Bot desktop app has a
+  reading.
 - **Codex** — appears when Codex CLI is signed in to a plan with rate limits.
   An API-key sign-in has no plan limits and stays out of the bar. Since
   December 2026, Plus, Pro and Business share one allowance between ChatGPT
@@ -249,12 +250,26 @@ the local OpenCode record or `opencode.db`.
 
 ### Grok
 
-The collector asks Grok's billing service directly first
-(`GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`) using the
-saved sign-in in `~/.grok/auth.json` (read-only, never renewed) and takes the
-plan label and client version from the newest billing line in
-`~/.grok/logs/unified.jsonl`. When the direct path cannot be used (missing or
-expired token), it falls back to that log snapshot. Per-turn ledgers under
+The collector asks Grok's billing service directly first using the saved
+sign-in in `~/.grok/auth.json` (read-only, never renewed) and takes the plan
+label and client version from the newest billing line in
+`~/.grok/logs/unified.jsonl`:
+
+- `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` carries the
+  current period's included-usage window (a **Weekly limit** for a grandfathered
+  weekly plan, or a **Monthly limit** when that is the period). Its absence of
+  `creditUsagePercent` on a unified-billing account means usage is counted
+  against the monthly quota instead.
+- `GET https://cli-chat-proxy.grok.com/v1/billing` carries a unified-billing
+  account's monthly included quota (`monthlyLimit` against `used`, ending at
+  `billingPeriodEnd`). If that is the account's only window, the widget shows
+  just that one **Monthly limit** bar; if the account still carries both the
+  weekly credits and the monthly quota, both are shown side by side. A unified
+  account with no monthly quota yet keeps its 0% weekly window.
+
+When the direct path cannot be used (missing or expired token), it falls back
+to the log snapshot and then to Omarchy's Grok record (`Weekly` / `Monthly`
+labels map to one bar each). Per-turn ledgers under
 `~/.grok/sessions/<workspace>/<session>/usage.json` supply local activity.
 
 **Grok Bot** has a separate weekly allowance. Its desktop app caches the reading
@@ -265,7 +280,9 @@ dash.
 
 Grok Bot on its own is enough: without a Grok CLI snapshot, Grok shows **Grok
 Bot weekly** alone (with the plan label from the Bot's reading), without
-fabricating an empty 0% weekly row.
+fabricating an empty 0% weekly row. A fresh Bot reading also supersedes an
+expired/stale CLI plan snapshot, so an account with just the Bot allowance
+shows its one bar rather than an old weekly window beside it.
 
 ### Codex
 
@@ -364,7 +381,7 @@ source, and the collector normalizes them into the same shape:
 | --- | --- |
 | OpenRouter | Management key (`OPENROUTER_MANAGEMENT_KEY`, `secret-tool`, or the `0600` key file): `/api/v1/keys`, `/api/v1/credits`, `/api/v1/analytics/meta`, `POST /api/v1/analytics/query`. Otherwise `OPENROUTER_API_KEY`, OpenCode `auth.json`, or `opencode auth export`; then `/api/v1/key` and `/api/v1/credits` |
 | OpenCode | Direct: `opencode.db` sign-in → `opencode.ai/zen/go/v1/usage` + Console budgets; fallback: `opencode api --standalone GET /api/experimental/usage/limits` (and plain `api` only if `opencode service status` reports it running) |
-| Grok | Direct: `~/.grok/auth.json` → `cli-chat-proxy.grok.com/v1/billing?format=credits` (tier/version from newest log line); fallback: `scripts/grok.js` over `~/.grok`, Grok Bot cache, Omarchy `grok.json` |
+| Grok | Direct: `~/.grok/auth.json` → `cli-chat-proxy.grok.com/v1/billing?format=credits` (period window; tier/version from newest log line), plus `GET /v1/billing` for a unified-billing account's monthly quota; fallback: `scripts/grok.js` over `~/.grok`, Grok Bot cache, Omarchy `grok.json` |
 | Codex | Direct: `$CODEX_HOME/auth.json` → `chatgpt.com/backend-api/wham/usage`; fallback: `omarchy-agent-usage-codex --limits-only` and `~/.local/state/omarchy/agents/usage/codex.json` |
 | Claude | Direct: `<CLAUDE_CONFIG_DIR or ~/.claude>/.credentials.json` → `api.anthropic.com/api/oauth/usage`, activity from `projects/**/*.jsonl`; fallback: `omarchy-agent-usage-claude --limits-only` and `~/.local/state/omarchy/agents/usage/claude.json` |
 | Antigravity | Local `language_server` loopback Connect-RPC → read-only OAuth (`secret-tool` / `antigravity-oauth-token` / `oauth_creds.json`) against `daily-cloudcode-pa.googleapis.com` → `agy -p /usage` when *Limits paused* (≤ once per 10 min) |

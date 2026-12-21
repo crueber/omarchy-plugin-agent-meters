@@ -914,6 +914,9 @@ async function collectCodex() {
 // --------------------------------------------------------------------- Grok
 
 const GROK_BILLING_ENDPOINT = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits'
+// Unified billing counts usage against this monthly included quota; the same
+// endpoint without the credits format answers it (config.monthlyLimit/used).
+const GROK_MONTHLY_ENDPOINT = 'https://cli-chat-proxy.grok.com/v1/billing'
 const GROK_ISSUER_PREFIX = 'https://auth.x.ai'
 
 function grokPeriod(periodType) {
@@ -972,8 +975,47 @@ async function fetchGrokDirect(grokHome, clientVersion, now) {
   if (clientVersion) headers['x-grok-client-version'] = clientVersion
   const res = await httpsRequest('GET', GROK_BILLING_ENDPOINT, headers, null, null, cred.key)
   if (res.transport || res.status !== 200 || !res.doc || typeof res.doc !== 'object') return null
-  if (!grokHelper.parseConfig({ ctx: res.doc }, now)) return null
-  return res.doc
+  const parsed = grokHelper.parseConfig({ ctx: res.doc, ts: new Date(now).toISOString() }, now)
+  if (!parsed) return null
+
+  const fetchMonthly = async function() {
+    const mres = await httpsRequest('GET', GROK_MONTHLY_ENDPOINT, headers, null, null, cred.key)
+    if (mres.transport || mres.status !== 200 || !mres.doc || typeof mres.doc !== 'object') return { ok: false }
+    return { ok: true, doc: mres.doc }
+  }
+
+  const limits = []
+  if (parsed.weekly) {
+    limits.push(parsed.weekly)
+    // A unified-billing account can carry both the weekly credits and the
+    // monthly included quota; Grok's own /usage shows them side by side.
+    if (parsed.unified && parsed.weekly.label === 'Weekly') {
+      const monthly = await fetchMonthly()
+      if (monthly.ok) {
+        const window = grokHelper.monthlyWindow(monthly.doc, now)
+        if (window) limits.push(window)
+      }
+    }
+  } else {
+    // Unified billing without a weekly credits window: the monthly included
+    // quota is the only usage bar (unless the account has no quota yet, in
+    // which case the weekly window is the 0%-used limit it has).
+    const monthly = await fetchMonthly()
+    if (!monthly.ok) return null
+    const quota = grokHelper.monthlyQuota(monthly.doc)
+    if (quota === null) return null
+    if (quota <= 0) {
+      const fallback = grokHelper.creditsWindow(res.doc.config, now, false)
+      if (!fallback) return null
+      limits.push(fallback)
+    } else {
+      const window = grokHelper.monthlyWindow(monthly.doc, now)
+      if (!window) return null
+      limits.push(window)
+    }
+  }
+  if (limits.length === 0) return null
+  return { limits: limits }
 }
 
 // The plan pool's length: its own start to its end when the snapshot has both,
@@ -1005,6 +1047,47 @@ function grokBotLimit(bot, now) {
   }
 }
 
+function grokPlanLimit(window) {
+  if (!window || number(window.usedPercent) === null) return null
+  const period = grokPeriod(window.periodType)
+  const label = window.label === 'Monthly' ? 'Monthly' : 'Weekly'
+  return {
+    key: label === 'Monthly' ? 'monthly' : 'weekly',
+    label: label,
+    short: period.short,
+    detail: period.detail,
+    percent: clamp(number(window.usedPercent) || 0, 0, 100),
+    resetsAt: dateMs(window.resetsAt),
+    stale: window.expired === true,
+    windowMs: grokPeriodMs(window.periodType, window.periodStart, dateMs(window.resetsAt))
+  }
+}
+
+// Omarchy's Grok record uses the same display labels ("Weekly", "Monthly",
+// "Grok Bot weekly"). Percent values there are fractions of 1.
+function grokRecordLimit(entry, record) {
+  const label = plain(entry && entry.label, 60).trim()
+  const lower = label.toLowerCase()
+  const bot = lower.indexOf('bot') >= 0
+  const monthly = lower.indexOf('month') >= 0
+  const daily = lower.indexOf('day') >= 0
+  const periodType = monthly ? 'USAGE_PERIOD_TYPE_MONTHLY' : (daily ? 'USAGE_PERIOD_TYPE_DAILY' : 'USAGE_PERIOD_TYPE_WEEKLY')
+  const raw = number(entry && entry.percent)
+  const percent = raw === null ? 0 : clamp(raw * (raw <= 1 ? 100 : 1), 0, 100)
+  const resetsAt = dateMs(entry && entry.resetsAt)
+  const period = grokPeriod(periodType)
+  return {
+    key: bot ? 'bot' : (monthly ? 'monthly' : 'weekly'),
+    label: bot ? 'Grok Bot' : (label || (monthly ? 'Monthly' : 'Weekly')),
+    short: bot ? 'bot' : period.short,
+    detail: bot ? 'Grok Bot weekly' : period.detail,
+    percent: percent,
+    resetsAt: resetsAt,
+    stale: record && record.limitsStale === true,
+    windowMs: bot ? WEEK_MS : grokPeriodMs(periodType, 0, resetsAt)
+  }
+}
+
 async function collectGrok() {
   const now = nowMs()
   const grokHome = grokHomeDir()
@@ -1029,81 +1112,80 @@ async function collectGrok() {
     budgets: []
   }
 
-  let config = null
-  const clientVersion = headerSafe(found.message && found.message.ver)
-  const directBilling = await fetchGrokDirect(grokHome, clientVersion, now)
-  if (directBilling) {
-    const billing = Object.assign({}, directBilling)
-    if (billing.subscriptionTier === undefined && found.message && found.message.ctx && found.message.ctx.subscriptionTier) {
-      billing.subscriptionTier = found.message.ctx.subscriptionTier
+  const addBot = function() {
+    if (botReading && number(botReading.percent) !== null && botReading.hasIncluded !== false) {
+      provider.limits.push(grokBotLimit(botReading, now))
     }
-    config = grokHelper.parseConfig({ ctx: billing, ts: new Date(now).toISOString() }, now)
-    if (config) provider.source = 'grok-direct'
   }
-  if (!config && found.message) {
-    config = grokHelper.parseConfig(found.message, now)
+  const botFresh = !!(botReading && number(botReading.percent) !== null &&
+    botReading.hasIncluded !== false && grokBotLimit(botReading, now).stale !== true)
+
+  let planWindows = null
+  const clientVersion = headerSafe(found.message && found.message.ver)
+  const direct = await fetchGrokDirect(grokHome, clientVersion, now)
+  if (direct) {
+    planWindows = direct.limits
+    provider.source = 'grok-direct'
+    const logTier = found.message && found.message.ctx && found.message.ctx.subscriptionTier
+    provider.tier = plain(logTier || (record && record.tierLabel), 60)
+  } else if (found.message) {
+    const config = grokHelper.parseConfig(found.message, now)
+    if (config && config.weekly) {
+      planWindows = [config.weekly]
+      provider.source = 'grok-log'
+      provider.tier = plain(config.tier || (record && record.tierLabel), 60)
+    }
   }
 
-  if (!config) {
-    // Grok Bot without a Grok CLI snapshot: show only Grok Bot weekly
-    // (never fabricate an empty 0% Weekly limit placeholder).
-    if (botReading && number(botReading.percent) !== null) {
-      provider.source = 'grok-bot'
-      provider.tier = plain(botReading.plan, 60)
-      provider.limits.push(grokBotLimit(botReading, now))
-      provider.available = true
-      return provider
+  // A fresh Grok Bot reading is the current one-bar allowance for a Grok Bot
+  // plan; do not keep an older expired/stale CLI plan window beside it. An
+  // active CLI window (grandfathered weekly plan, or both unified windows)
+  // still stands alongside the Bot bar.
+  if (botFresh && planWindows) planWindows = planWindows.filter(function(window) { return window.expired !== true })
+
+  if (planWindows && planWindows.length > 0) {
+    provider.limits = planWindows.map(grokPlanLimit).filter(Boolean)
+    addBot()
+    let since = 0
+    for (const window of planWindows) {
+      const start = number(window.periodStart) || 0
+      if (start > 0 && (since === 0 || start < since)) since = start
     }
-    // No log or direct snapshot: fall back to the Omarchy record if it has limits.
-    if (record && Array.isArray(record.limits) && record.limits.length > 0) {
-      provider.tier = plain(record.tierLabel, 60)
-      provider.status = plain(record.usageStatusText, 120)
-      provider.limits = record.limits.map(function(entry) {
-        const label = plain(entry.label, 60)
-        const bot = label.toLowerCase().indexOf('bot') >= 0
-        return {
-          key: bot ? 'bot' : 'weekly',
-          label: label || 'Weekly',
-          short: 'wk',
-          detail: label || 'Weekly limit',
-          percent: clamp((number(entry.percent) || 0) * ((number(entry.percent) || 0) <= 1 ? 100 : 1), 0, 100),
-          resetsAt: dateMs(entry.resetsAt),
-          stale: record.limitsStale === true,
-          windowMs: bot ? WEEK_MS : grokPeriodMs('', 0, dateMs(entry.resetsAt))
-        }
-      })
-      provider.activity = activityOf(record)
-      provider.available = true
+    if (!(since > 0)) since = now - 7 * DAY_MS
+    const local = grokHome ? grokHelper.walkSessionUsage(path.join(grokHome, 'sessions'), since) : null
+    if (local) {
+      provider.activity.period = 'week'
+      provider.activity.prompts = Math.max(0, Math.round(number(local.turns) || 0))
+      provider.activity.tokens = Math.max(0, Math.round(number(local.tokens) || 0))
     }
+    provider.available = provider.limits.length > 0 || provider.tier !== ''
     return provider
   }
 
-  provider.tier = plain(config.tier, 60)
-  const weekly = config.weekly
-  if (weekly && number(weekly.usedPercent) !== null) {
-    const period = grokPeriod(weekly.periodType)
-    provider.limits.push({
-      key: 'weekly',
-      label: 'Weekly',
-      short: period.short,
-      detail: period.detail,
-      percent: clamp(number(weekly.usedPercent) || 0, 0, 100),
-      resetsAt: dateMs(weekly.resetsAt),
-      stale: weekly.expired === true,
-      windowMs: grokPeriodMs(weekly.periodType, weekly.periodStart, dateMs(weekly.resetsAt))
-    })
+  // No direct or log plan window: fall back to Omarchy's record if it has
+  // limits (unless it is a stale snapshot beside a fresh Bot bar), then to
+  // the Grok Bot app's own reading.
+  if (record && Array.isArray(record.limits) && record.limits.length > 0 &&
+      !(botFresh && record.limitsStale === true)) {
+    provider.source = 'omarchy-agent-usage'
+    provider.tier = plain(record.tierLabel, 60) || (botReading ? plain(botReading.plan, 60) : '')
+    provider.status = plain(record.usageStatusText, 120)
+    provider.hint = plain(record.authHelpText, 240)
+    provider.limits = record.limits
+      .filter(function(entry) { return entry && number(entry.percent) !== null })
+      .map(function(entry) { return grokRecordLimit(entry, record) })
+    addBot()
+    provider.activity = activityOf(record)
+    provider.available = provider.limits.length > 0 || provider.tier !== ''
+    return provider
   }
-  if (botReading && number(botReading.percent) !== null) {
+
+  if (botReading && number(botReading.percent) !== null && botReading.hasIncluded !== false) {
+    provider.source = 'grok-bot'
+    provider.tier = plain(botReading.plan, 60)
     provider.limits.push(grokBotLimit(botReading, now))
+    provider.available = true
   }
-  const since = weekly && weekly.periodStart > 0 ? weekly.periodStart : now - 7 * DAY_MS
-  const local = grokHome ? grokHelper.walkSessionUsage(path.join(grokHome, 'sessions'), since) : null
-  if (local) {
-    provider.activity.period = 'week'
-    provider.activity.prompts = Math.max(0, Math.round(number(local.turns) || 0))
-    provider.activity.tokens = Math.max(0, Math.round(number(local.tokens) || 0))
-  }
-  provider.available = provider.limits.length > 0 || provider.tier !== ''
   return provider
 }
 

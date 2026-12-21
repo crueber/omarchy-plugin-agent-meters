@@ -712,6 +712,28 @@ try {
     assert.strictEqual(grok.limits[0].stale, false)
     assert.strictEqual(grok.limits[0].windowMs, WEEK_MS, 'Grok Bot is weekly')
     assert.strictEqual(grok.limits[0].readAt, NOW - 60000, 'the Bot reading\'s own time, not the CLI snapshot\'s')
+
+    // A stale, expired CLI plan snapshot from an older entitlement does not
+    // add a second bar beside the fresh Bot allowance.
+    const staleGrok = path.join(tmp, 'grok-stale-log')
+    fs.mkdirSync(path.join(staleGrok, 'logs'), { recursive: true })
+    fs.writeFileSync(path.join(staleGrok, 'logs', 'unified.jsonl'), JSON.stringify({
+      msg: 'billing: fetched credits config',
+      ver: '1.0.77',
+      ts: new Date(NOW - 30 * DAY_MS).toISOString(),
+      ctx: {
+        subscriptionTier: 'SuperGrok',
+        config: {
+          creditUsagePercent: 2,
+          isUnifiedBillingUser: true,
+          currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: new Date(NOW - 5 * DAY_MS).toISOString() }
+        }
+      }
+    }) + '\n')
+    const one = run({ botHome: botDir, grokHome: staleGrok })
+    assert.strictEqual(one.byId.grok.source, 'grok-bot')
+    assert.deepStrictEqual(one.byId.grok.limits.map(function(l) { return l.key }), ['bot'],
+      'only the current Grok Bot bar remains')
   })
 
   test('Codex direct-first reads chatgpt.com/backend-api/wham/usage with parity and falls back when expired', function() {
@@ -925,6 +947,92 @@ JSON`)
     assert.strictEqual(fb.byId.grok.limits[0].percent, 10)
     assert.strictEqual(fb.byId.grok.limits[0].windowMs, 6 * DAY_MS, 'the log snapshot keeps its own span')
     assert.strictEqual(fb.calls.length, 0)
+  })
+
+  test('Grok unified billing: monthly-only, both windows, and zero monthly quota', function() {
+    const gDir = path.join(tmp, 'grok-unified')
+    fs.mkdirSync(path.join(gDir, 'logs'), { recursive: true })
+    const grokSecret = 'xai-demo-unified-token-98765'
+    fs.writeFileSync(path.join(gDir, 'auth.json'), JSON.stringify({
+      'https://auth.x.ai': { key: grokSecret, expires_at: new Date(NOW + 3600000).toISOString(), user_id: 'user_42' }
+    }))
+    fs.writeFileSync(path.join(gDir, 'logs', 'unified.jsonl'), JSON.stringify({
+      msg: 'billing: fetched credits config',
+      ver: '1.0.116',
+      ts: new Date(NOW - 60000).toISOString(),
+      ctx: { subscriptionTier: 'SuperGrok' }
+    }) + '\n')
+    const creditsUrl = 'GET https://cli-chat-proxy.grok.com/v1/billing?format=credits'
+    const monthlyUrl = 'GET https://cli-chat-proxy.grok.com/v1/billing'
+    const periodEnd = new Date(NOW + 10 * DAY_MS).toISOString()
+    const monthEnd = new Date(NOW + 18 * DAY_MS).toISOString()
+    const creditsConfig = function(extra) {
+      return { config: Object.assign({
+        isUnifiedBillingUser: true,
+        currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', start: new Date(NOW - 2 * DAY_MS).toISOString(), end: periodEnd }
+      }, extra || {}) }
+    }
+    const monthlyDoc = function(quota, used) {
+      return { config: {
+        monthlyLimit: { val: quota }, used: { val: used },
+        billingPeriodStart: new Date(NOW - 10 * DAY_MS).toISOString(), billingPeriodEnd: monthEnd
+      } }
+    }
+    const read = function(routes) { return run({ grokHome: gDir, routes: routes }).byId.grok }
+
+    // New unified-billing account: no weekly credits window, only the monthly
+    // included quota. Just one bar.
+    const rMonthly = run({ grokHome: gDir, routes: { [creditsUrl]: { status: 200, body: creditsConfig() }, [monthlyUrl]: { status: 200, body: monthlyDoc(1000, 250) } } })
+    const monthly = rMonthly.byId.grok
+    assert.strictEqual(monthly.source, 'grok-direct')
+    assert.strictEqual(monthly.tier, 'SuperGrok')
+    assert.deepStrictEqual(urls(rMonthly), [creditsUrl, monthlyUrl], 'credits then monthly')
+    assert.deepStrictEqual(monthly.limits.map(function(l) { return l.key }), ['monthly'], 'only the monthly bar')
+    assert.strictEqual(monthly.limits[0].label, 'Monthly')
+    assert.strictEqual(monthly.limits[0].detail, 'Monthly limit')
+    assert.strictEqual(monthly.limits[0].short, 'mo')
+    assert.strictEqual(monthly.limits[0].percent, 25)
+    assert.strictEqual(monthly.limits[0].resetsAt, Date.parse(monthEnd))
+    assert.ok(monthly.limits[0].windowMs > 27 * DAY_MS, 'the billing period is carried')
+
+    // A unified account that still has weekly credits shows both side by side.
+    const both = read({ [creditsUrl]: { status: 200, body: creditsConfig({ creditUsagePercent: 10 }) }, [monthlyUrl]: { status: 200, body: monthlyDoc(1000, 500) } })
+    assert.deepStrictEqual(both.limits.map(function(l) { return l.key }), ['weekly', 'monthly'])
+    assert.deepStrictEqual(both.limits.map(function(l) { return l.percent }), [10, 50])
+
+    // A new unified account with no monthly quota yet has 0% weekly usage.
+    const zero = read({ [creditsUrl]: { status: 200, body: creditsConfig() }, [monthlyUrl]: { status: 200, body: monthlyDoc(0, 0) } })
+    assert.deepStrictEqual(zero.limits.map(function(l) { return l.key }), ['weekly'])
+    assert.strictEqual(zero.limits[0].percent, 0)
+
+    // Old non-unified plan: weekly only, no monthly request.
+    const oldRun = run({ grokHome: gDir, routes: { [creditsUrl]: { status: 200, body: { config: { creditUsagePercent: 12, currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: periodEnd } } } } } })
+    assert.deepStrictEqual(urls(oldRun), [creditsUrl], 'no monthly request for an old plan')
+    assert.deepStrictEqual(oldRun.byId.grok.limits.map(function(l) { return l.key }), ['weekly'])
+    assert.strictEqual(oldRun.byId.grok.limits[0].label, 'Weekly')
+    assert.strictEqual(oldRun.byId.grok.limits[0].percent, 12)
+  })
+
+  test('Grok Omarchy record maps Weekly and Monthly labels without fabricating a weekly bar', function() {
+    const empty = path.join(tmp, 'grok-record-home')
+    const gHome = path.join(empty, 'grok')
+    fs.mkdirSync(path.join(empty, '.local/state/omarchy/agents/usage'), { recursive: true })
+    fs.writeFileSync(path.join(empty, '.local/state/omarchy/agents/usage/grok.json'), JSON.stringify({
+      tierLabel: 'SuperGrok',
+      usageStatusText: '',
+      authHelpText: '',
+      limits: [{ label: 'Monthly', percent: 0.25, resetsAt: new Date(NOW + 10 * DAY_MS).toISOString() }]
+    }))
+    const r = run({
+      env: { HOME: empty, XDG_STATE_HOME: path.join(empty, '.local/state'), XDG_CONFIG_HOME: path.join(empty, '.config'), XDG_DATA_HOME: path.join(empty, '.local/share'), XDG_CACHE_HOME: path.join(empty, '.cache') },
+      grokHome: gHome, botHome: path.join(empty, 'no-bot')
+    })
+    const grok = r.byId.grok
+    assert.strictEqual(grok.source, 'omarchy-agent-usage')
+    assert.deepStrictEqual(grok.limits.map(function(l) { return l.key }), ['monthly'], 'one monthly bar, no weekly placeholder')
+    assert.strictEqual(grok.limits[0].detail, 'Monthly limit')
+    assert.strictEqual(grok.limits[0].percent, 25)
+    assert.strictEqual(grok.limits[0].short, 'mo')
   })
 
   test('OpenCode uses --standalone first, checks service status before plain api, and supports direct SQLite reads', function() {

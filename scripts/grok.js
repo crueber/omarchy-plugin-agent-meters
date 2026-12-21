@@ -5,9 +5,13 @@
 //
 // Grok's TUI asks its background service for billing/credits when a session
 // starts. The shell logs the response as `billing: fetched credits config`.
-// That line contains the weekly usage percentage, the billing period, the
+// That line contains the current period's included usage, the period, the
 // plan tier, and on-demand/prepaid amounts. Reading it needs no token, no
 // network request, and no Grok process of our own.
+//
+// Unified-billing accounts count usage against a monthly quota answered by
+// the same endpoint without `?format=credits`; collect.js asks it directly
+// when the weekly credits window is absent (or alongside it when both exist).
 //
 // Local session ledgers (sessions/<workspace>/<session>/usage.json) give
 // per-turn tokens and Grok's own cost ticks. Only numbers are read; prompts,
@@ -112,41 +116,104 @@ function lastBillingMessage(logPath) {
   return { message: null, error: 'no billing snapshot in the Grok log yet' }
 }
 
+function parseTimeMs(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? (value <= 1e12 ? value * 1000 : value) : 0
+  if (typeof value !== 'string' || value.trim() === '') return 0
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function amount(value) {
+  if (value && typeof value === 'object' && num(value.val) !== null) return num(value.val)
+  const n = num(value)
+  return n === null ? null : n
+}
+
+// The credits endpoint's one window: how much of the current period's
+// included usage is gone. A unified-billing account leaves creditUsagePercent
+// out and counts usage against the monthly quota instead (null); an ended
+// period without a percentage says nothing. A unified-billing account with
+// no monthly quota yet falls back to this window as 0% used.
+function creditsWindow(config, nowMs, unified) {
+  if (!config || typeof config !== 'object') return null
+  const period = config.currentPeriod && typeof config.currentPeriod === 'object'
+    ? config.currentPeriod : null
+  if (!period) return null
+  const endMs = parseTimeMs(period.end)
+  if (!(endMs > 0)) return null
+  let used = num(config.creditUsagePercent)
+  if (used === null) {
+    if (unified !== false && config.isUnifiedBillingUser === true) return null
+    if (endMs <= nowMs) return null
+    used = 0
+  }
+  const type = text(period.type, 60)
+  const label = type.toUpperCase().indexOf('MONTH') >= 0 ? 'Monthly' : 'Weekly'
+  const startMs = parseTimeMs(period.start)
+  return {
+    label: label,
+    usedPercent: Math.max(0, Math.min(100, used)),
+    periodType: type,
+    periodStart: startMs || 0,
+    resetsAt: endMs,
+    expired: nowMs >= endMs
+  }
+}
+
+// The monthly included quota of a unified-billing account (the same endpoint
+// without the credits format). `/v1/billing` carries config.monthlyLimit and
+// config.used; a zero or absent quota means no monthly window.
+function monthlyQuota(data) {
+  const config = data && data.config && typeof data.config === 'object' ? data.config : null
+  if (!config) return null
+  const quota = amount(config.monthlyLimit)
+  if (quota === null) return 0
+  return quota
+}
+
+function monthlyWindow(data, nowMs) {
+  const config = data && data.config && typeof data.config === 'object' ? data.config : null
+  if (!config) return null
+  const quota = amount(config.monthlyLimit)
+  if (quota === null || !(quota > 0)) return null
+  const used = amount(config.used) || 0
+  const endMs = parseTimeMs(config.billingPeriodEnd)
+  if (!(endMs > 0)) return null
+  const startMs = parseTimeMs(config.billingPeriodStart)
+  return {
+    label: 'Monthly',
+    usedPercent: Math.max(0, Math.min(100, used / quota * 100)),
+    periodType: 'USAGE_PERIOD_TYPE_MONTHLY',
+    periodStart: startMs || 0,
+    resetsAt: endMs,
+    expired: nowMs >= endMs
+  }
+}
+
 function parseConfig(message, nowMs) {
   const ctx = message && message.ctx && typeof message.ctx === 'object' ? message.ctx : null
   const config = ctx && ctx.config && typeof ctx.config === 'object' ? ctx.config : null
   if (!config) return null
 
-  const used = num(config.creditUsagePercent)
   const period = config.currentPeriod && typeof config.currentPeriod === 'object'
     ? config.currentPeriod : null
   if (!period) return null
-  // The server omits creditUsagePercent at the start of a fresh period; the
-  // TUI renders that as 0%, so treat an absent value as zero rather than
-  // discarding the new snapshot.
-  const usedPercent = used === null ? 0 : used
-
-  const startMs = Date.parse(period.start || '')
-  const endMs = Date.parse(period.end || '')
-  if (!Number.isFinite(endMs)) return null
-
-  const amount = function(value) {
-    if (value && typeof value === 'object' && num(value.val) !== null) return num(value.val)
-    return num(value)
-  }
+  const endMs = parseTimeMs(period.end)
+  if (!(endMs > 0)) return null
 
   const now = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now()
+  const weekly = creditsWindow(config, now, true)
+  // A unified-billing account can have no weekly credits window at all;
+  // that is a valid snapshot whose usage is on the monthly quota instead.
+  if (weekly === null && config.isUnifiedBillingUser !== true) return null
+
+  const used = num(config.creditUsagePercent)
   return {
     tier: text(ctx.subscriptionTier, 60),
     unified: config.isUnifiedBillingUser === true,
     snapshotAt: Math.max(0, Date.parse(message.ts || '') || 0),
-    weekly: {
-      usedPercent: Math.max(0, Math.min(100, usedPercent)),
-      periodType: text(period.type, 60),
-      periodStart: Number.isFinite(startMs) ? startMs : 0,
-      resetsAt: endMs,
-      expired: now >= endMs
-    },
+    weekly: weekly,
+    creditUsagePercent: used === null ? 0 : used,
     onDemand: {
       cap: Math.max(0, amount(config.onDemandCap) || 0),
       used: Math.max(0, amount(config.onDemandUsed) || 0),
@@ -314,7 +381,7 @@ function main() {
   // Grok Bot is read first: someone who only uses Grok Bot has no CLI log.
   const botReading = readBotUsage(botHomeDir())
   const config = found.message ? parseConfig(found.message) : null
-  if (!config) {
+  if (!config || !config.weekly) {
     if (botReading) {
       process.stdout.write(JSON.stringify({ ok: true, source: 'grok-bot', tier: botReading.plan, bot: botReading }) + '\n')
       return
@@ -362,6 +429,9 @@ if (require.main === module) {
     botHomeDir: botHomeDir,
     lastBillingMessage: lastBillingMessage,
     parseConfig: parseConfig,
+    creditsWindow: creditsWindow,
+    monthlyQuota: monthlyQuota,
+    monthlyWindow: monthlyWindow,
     readBotUsage: readBotUsage,
     walkSessionUsage: walkSessionUsage
   }
