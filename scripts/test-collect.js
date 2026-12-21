@@ -318,6 +318,73 @@ try {
     assert.strictEqual(r.output.indexOf('sk-or-'), -1)
   })
 
+  test('Claude direct-first reads the OAuth usage endpoint and model-scoped allowances', function() {
+    const claudeDir = path.join(home, '.claude')
+    fs.mkdirSync(claudeDir, { recursive: true })
+    const token = 'sk-ant-oat-SYNTHETIC-claude-token'
+    fs.writeFileSync(path.join(claudeDir, '.credentials.json'), JSON.stringify({
+      claudeAiOauth: {
+        accessToken: token,
+        expiresAt: NOW + 3600000,
+        refreshTokenExpiresAt: NOW + 86400000,
+        subscriptionType: 'max',
+        rateLimitTier: 'default_claude_max_5x'
+      }
+    }))
+    const usage = {
+      five_hour: { utilization: 12.0, resets_at: '2026-11-17T15:00:00.412345+00:00' },
+      seven_day: { utilization: 45, resets_at: '2026-11-20T08:00:00+00:00' },
+      seven_day_oauth_apps: { utilization: 70, resets_at: null },
+      seven_day_opus: null,
+      seven_day_sonnet: { utilization: '30%', resets_at: 1795334400 },
+      seven_day_fable: { utilization: 99, resets_at: null },
+      limits: [
+        { kind: 'weekly_scoped', percent: 8, resets_at: '2026-11-21T00:00:00Z',
+          scope: { model: { id: 'claude-fable-x', display_name: 'Fable' } } },
+        { kind: 'weekly_scoped', percent: 50,
+          scope: { model: { id: 'claude-fable-x', display_name: 'Fable' } } },
+        { kind: 'five_hour_scoped', percent: 0.6,
+          scope: { model: { id: 'claude-zephyr-1', display_name: '' } } },
+        { kind: 'weekly', percent: 20, scope: { workspace: { id: 'ws' } } },
+        { kind: 'weekly_scoped', percent: null, scope: { model: { display_name: 'Nullmodel' } } }
+      ]
+    }
+    const extra = {}
+    extra['GET https://api.anthropic.com/api/oauth/usage'] = { status: 200, body: usage }
+    try {
+      const r = run({ routes: extra })
+      const p = r.byId.claude
+      assert.strictEqual(p.source, 'anthropic-oauth')
+      assert.strictEqual(p.available, true)
+      assert.strictEqual(p.tier, 'Max 5x')
+      assert.strictEqual(p.status, '')
+      assert.strictEqual(p.error, '')
+      assert.strictEqual(r.output.indexOf(token), -1, 'the Claude token never reaches the output')
+      assert.deepStrictEqual(p.limits.map(function(l) { return l.key }),
+        ['session', 'weekly', 'fable', 'claude-zephyr-1-session', 'sonnet'])
+      assert.deepStrictEqual(p.limits.map(function(l) { return l.label }),
+        ['Session (5-hour)', 'Weekly (7-day)', 'Fable Weekly', 'claude-zephyr-1 Session', 'Sonnet Weekly'])
+      assert.deepStrictEqual(p.limits.map(function(l) { return l.short }),
+        ['5h', '7d', 'fable', 'claude-zephy', 'sonnet'])
+      assert.deepStrictEqual(p.limits.map(function(l) { return l.percent }), [12, 45, 8, 0.6, 30])
+      assert.strictEqual(p.limits[0].resetsAt, Date.parse('2026-11-17T15:00:00.412345+00:00'))
+      assert.strictEqual(p.limits[2].resetsAt, Date.parse('2026-11-21T00:00:00Z'))
+      assert.strictEqual(p.limits[4].resetsAt, 1795334400 * 1000)
+      assert.strictEqual(p.limits[0].windowMs, SESSION_MS)
+      assert.strictEqual(p.limits[1].windowMs, WEEK_MS)
+      assert.strictEqual(p.limits[2].windowMs, WEEK_MS)
+      assert.strictEqual(p.limits[3].windowMs, SESSION_MS)
+      const probe = r.calls.find(function(call) { return call.url === 'https://api.anthropic.com/api/oauth/usage' })
+      assert.ok(probe, 'the usage endpoint was called')
+      assert.strictEqual(probe.authorization, 'Bearer ' + token)
+      assert.strictEqual(probe.headers['anthropic-beta'], 'oauth-2025-04-20')
+    } finally {
+      fs.rmSync(claudeDir, { recursive: true, force: true })
+      const profile = path.join(home, '.claude.json')
+      if (fs.existsSync(profile)) fs.rmSync(profile)
+    }
+  })
+
   test('per-key mode is unchanged without a management key', function() {
     const extra = {}
     extra[KEY] = { status: 200, body: { data: { label: 'sk-or-v1-123...01b2', limit: 20, limit_reset: 'daily', usage_daily: 5, usage_monthly: 9 } } }
@@ -1229,12 +1296,12 @@ test('local JSON reads are bounded at 1 MiB', function() {
 })
 
 const AG = require('./antigravity.js')
+const CH = require('./claude.js')
 
 test('UsageHosts allows only fixed HTTPS hosts for credentials', function() {
-  for (const host of ['openrouter.ai', 'chatgpt.com', 'cli-chat-proxy.grok.com', 'opencode.ai', 'daily-cloudcode-pa.googleapis.com']) {
+  for (const host of ['openrouter.ai', 'api.anthropic.com', 'chatgpt.com', 'cli-chat-proxy.grok.com', 'opencode.ai', 'daily-cloudcode-pa.googleapis.com']) {
     assert.strictEqual(C.isAllowedUsageHost('https://' + host + '/v1/test'), true, host + ' allowed')
   }
-  assert.strictEqual(C.isAllowedUsageHost('https://api.anthropic.com/v1/test'), false, 'no request targets this host')
   assert.strictEqual(C.isAllowedUsageHost('https://cloudcode-pa.googleapis.com/v1/test'), false, 'Antigravity uses the daily- host')
   assert.strictEqual(C.isAllowedUsageHost('http://openrouter.ai/api/v1/key'), false, 'plain http refused')
   assert.strictEqual(C.isAllowedUsageHost('https://evil.example/v1/usage'), false, 'unknown host refused')
@@ -1365,6 +1432,208 @@ test('Antigravity: agy runs in a unique 0700 temp dir removed after each run', f
     if (savedLog === undefined) delete process.env.FAKE_AGY_CWD_LOG
     else process.env.FAKE_AGY_CWD_LOG = savedLog
     fs.rmSync(agyBin, { recursive: true, force: true })
+  }
+})
+
+test('Claude activity helpers and cache work like the app', function() {
+  const plan = CH.planLabel
+  assert.strictEqual(plan('default_claude_max_20x', 'max'), 'Max 20x')
+  assert.strictEqual(plan('default_claude_ai', 'pro'), 'Pro')
+  assert.strictEqual(plan('default_claude_max_5x', 'team'), 'Team 5x')
+  assert.strictEqual(plan('default_claude_max_5x', ''), 'Max 5x')
+  assert.strictEqual(plan('', ''), '')
+  assert.strictEqual(CH.utilization(0.6), 0.6)
+  assert.strictEqual(CH.utilization('45%'), 45)
+  assert.strictEqual(CH.utilization(150), 100)
+  assert.strictEqual(CH.utilization(null), null)
+  assert.strictEqual(CH.utilization(-1), null)
+  assert.strictEqual(CH.utilization('abc'), null)
+  assert.strictEqual(CH.utilization(true), null)
+
+  const scoped = CH.limitsFromPayload({ limits: [
+    { kind: 'monthly_scoped', percent: 5, scope: { model: { display_name: 'Opus 5 (1M context)' } } },
+    { kind: 'weekly_scoped', percent: 7, scope: { model: { display_name: 'Opus 5 (1M context)' } } },
+    { kind: 'five_hour_scoped', percent: 9, scope: { model: { display_name: 'Opus 5 (1M context)' } } }
+  ], seven_day: { utilization: 1 } })
+  assert.deepStrictEqual(scoped.map(function(l) { return l.key }),
+    ['weekly', 'opus-5-1m-context', 'opus-5-1m-context-session', 'opus-5-1m-context-monthly'])
+  assert.deepStrictEqual(scoped.map(function(l) { return l.label }),
+    ['Weekly (7-day)', 'Opus 5 (1M context) Weekly', 'Opus 5 (1M context) Session', 'Opus 5 (1M context) Monthly'])
+  assert.deepStrictEqual(scoped.slice(0, 3).map(function(l) { return l.windowMs }),
+    [WEEK_MS, WEEK_MS, SESSION_MS])
+  assert.strictEqual(scoped[3].windowMs, 30 * DAY_MS)
+
+  const clash = CH.limitsFromPayload({
+    limits: [
+      { kind: 'weekly_scoped', percent: 3, scope: { model: { display_name: 'Sonnet 4' } } },
+      { kind: 'seven_day_scoped', percent: 4, scope: { model: { display_name: 'Sonnet 4' } } },
+      { kind: '', percent: 6, scope: { model: { display_name: 'Fable' } } },
+      { kind: 'weekly_scoped', percent: 7, scope: { model: { display_name: 'Fable' } } }
+    ],
+    seven_day_sonnet: { utilization: 40 },
+    seven_day_haiku: { utilization: 2 }
+  })
+  assert.deepStrictEqual(clash.map(function(l) { return l.key }), ['sonnet-4', 'fable', 'haiku'])
+  assert.deepStrictEqual(clash.map(function(l) { return l.percent }), [3, 6, 2])
+
+  const creds = {
+    accessToken: 'tok', expiresAt: 0, refreshTokenExpiresAt: 0,
+    subscriptionType: 'max', rateLimitTier: 'default_claude_max_5x'
+  }
+  assert.strictEqual(CH.credentialStatus(creds, NOW).status, '')
+  assert.strictEqual(CH.credentialStatus(Object.assign({}, creds, { expiresAt: NOW - 1, refreshTokenExpiresAt: NOW + 1000 }), NOW).status, 'Limits paused')
+  assert.strictEqual(CH.credentialStatus(Object.assign({}, creds, { expiresAt: NOW - 1, refreshTokenExpiresAt: NOW - 1 }), NOW).status, 'Sign-in expired')
+  assert.strictEqual(CH.credentialStatus(Object.assign({}, creds, { accessToken: '' }), NOW).status, 'Waiting for auth')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-meters-claude-'))
+  try {
+    const dayStart = new Date()
+    dayStart.setHours(0, 0, 0, 0)
+    const now = dayStart.getTime() + 12 * 3600000
+    const early = dayStart.getTime() + 3600000
+    const later = dayStart.getTime() + 11 * 3600000
+    const yesterday = dayStart.getTime() - 3600000
+    const iso = function(ms) { return new Date(ms).toISOString() }
+    const json = function(obj) { return JSON.stringify(obj) }
+    const user = function(uuid, at, content, extra) {
+      return json(Object.assign({
+        type: 'user', uuid: uuid, timestamp: iso(at),
+        message: { role: 'user', content: content }
+      }, extra || {}))
+    }
+    const assistant = function(uuid, at, id, request, input, output, opts) {
+      opts = opts || {}
+      return json({
+        type: 'assistant', uuid: uuid, timestamp: iso(at), requestId: request,
+        isSidechain: opts.sidechain === true,
+        message: {
+          id: id, role: 'assistant', model: opts.model || 'claude-fable-x',
+          usage: {
+            input_tokens: input, output_tokens: output,
+            cache_read_input_tokens: opts.cacheRead || 0,
+            cache_creation_input_tokens: opts.cacheWrite || 0
+          }
+        }
+      })
+    }
+    const projects = path.join(root, 'projects')
+    const proj = path.join(projects, 'proj')
+    const sub = path.join(proj, 'session-a', 'subagents')
+    fs.mkdirSync(sub, { recursive: true })
+    const main = [
+      user('u0', yesterday, "yesterday's prompt"),
+      assistant('a0', yesterday, 'msg_y', 'req_y', 999, 999),
+      user('u1', early, 'fix the bug'),
+      assistant('a1', early, 'msg_1', 'req_1', 100, 20, { cacheRead: 300, cacheWrite: 80 }),
+      assistant('a1b', early, 'msg_1', 'req_1', 100, 20, { cacheRead: 300, cacheWrite: 80 }),
+      user('u2', early, [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }]),
+      user('u3', early, [{ type: 'text', text: 'and add a test' }]),
+      user('u4', early, '<command-name>/clear</command-name>'),
+      user('u5', early, '<local-command-stdout></local-command-stdout>'),
+      user('u6', early, '<command-name>/review</command-name>'),
+      user('u7', early, 'Caveat: ...', { isMeta: true }),
+      user('u8', early, 'summary', { isCompactSummary: true }),
+      user('u9', early, '[Request interrupted by user]'),
+      assistant('a2', later, 'msg_2', 'req_2', 10, 5),
+      assistant('a3', later, 'msg_s', 'req_s', 1, 1, { model: '<synthetic>' }),
+      'not json at all',
+      user('u10', later, '/model fable')
+    ].join('\n') + '\n'
+    fs.writeFileSync(path.join(proj, 'session-a.jsonl'), main)
+    const resumed = [
+      user('u1', early, 'fix the bug'),
+      assistant('a1', early, 'msg_1', 'req_1', 100, 20, { cacheRead: 300, cacheWrite: 80 }),
+      user('u11', later, 'next step')
+    ].join('\n')
+    fs.writeFileSync(path.join(proj, 'session-b.jsonl'), resumed)
+    fs.writeFileSync(path.join(sub, 'agent-1.jsonl'), [
+      user('s1', later, 'do the subtask', { isSidechain: true }),
+      assistant('s2', later, 'msg_a', 'req_a', 7, 3, { sidechain: true })
+    ].join('\n') + '\n')
+    const stale = path.join(proj, 'old.jsonl')
+    fs.writeFileSync(stale, user('o1', later, 'ghost') + '\n')
+    fs.utimesSync(stale, new Date(yesterday - 86400000), new Date(yesterday - 86400000))
+    fs.writeFileSync(path.join(proj, 'notes.txt'), user('x1', later, 'ghost') + '\n')
+
+    const cacheUrl = path.join(root, 'cache', 'sub', 'claude-activity.json')
+    const store = new CH.ClaudeActivityStore(cacheUrl)
+    const a = store.scan(projects, now)
+    assert.strictEqual(a.period, 'today')
+    assert.strictEqual(a.prompts, 4, 'typed prompts today, deduplicated')
+    assert.strictEqual(a.tokens, 525, 'tokens today, deduplicated by message+request')
+    assert.strictEqual(fs.statSync(path.dirname(cacheUrl)).mode & 0o777, 0o700, 'cache dir 0700')
+    assert.strictEqual(fs.statSync(cacheUrl).mode & 0o777, 0o600, 'cache file 0600')
+    const raw = fs.readFileSync(cacheUrl, 'utf8')
+    assert.ok(raw.indexOf('fix the bug') < 0 && raw.indexOf('"msg_1:req_1"') < 0, 'no prompt text or raw ids cached')
+
+    // Growth is read from the offset, not from 0; a truncated file re-reads
+    // from 0 while dedupe keeps replies counted once; a partial line waits.
+    const line = function(lines) { return lines.join('\n') + '\n' }
+    // Use a fresh project root so unrelated fixtures do not add to the counts.
+    const pCacheUrl = path.join(root, 'cache', 'persist.json')
+    const pStore = new CH.ClaudeActivityStore(pCacheUrl)
+    const pRoot = path.join(root, 'persist')
+    fs.mkdirSync(pRoot, { recursive: true })
+    const pFile = path.join(pRoot, 's.jsonl')
+    fs.writeFileSync(pFile, line([user('p1', early, 'one'), assistant('m1', early, 'msg_m1', 'req_m1', 10, 1)]))
+    let pa = pStore.scan(pRoot, now)
+    assert.deepStrictEqual([pa.prompts, pa.tokens], [1, 11])
+    fs.appendFileSync(pFile, line([
+      assistant('m2', early, 'msg_m1', 'req_m1', 10, 1),
+      user('p2', early, 'two'), assistant('m3', early, 'msg_m2', 'req_m2', 100, 0)
+    ]))
+    pa = pStore.scan(pRoot, now)
+    assert.deepStrictEqual([pa.prompts, pa.tokens], [2, 111])
+    const stateAfter = JSON.parse(fs.readFileSync(pCacheUrl, 'utf8'))
+    const fileState = stateAfter.files[pFile]
+    assert.strictEqual(fileState.offset, fs.statSync(pFile).size, 'offset at end')
+
+    // Rewrite the first uuid in place and append p3: a re-read from 0 would
+    // count the replacement uuid too.
+    let text = fs.readFileSync(pFile, 'utf8').replace('"uuid":"p1"', '"uuid":"z1"')
+    fs.writeFileSync(pFile, text)
+    fs.appendFileSync(pFile, line([user('p3', early, 'three')]))
+    pa = pStore.scan(pRoot, now)
+    assert.strictEqual(pa.prompts, 3, 'growth read from the offset only')
+
+    // Truncate to a new prompt: re-read from 0, dedupe keeps earlier replies.
+    fs.writeFileSync(pFile, line([user('p4', early, 'four')]))
+    pa = pStore.scan(pRoot, now)
+    assert.strictEqual(pa.prompts, 4)
+    assert.strictEqual(pa.tokens, 111)
+
+    // Same-size rewrite with a new mtime re-reads from 0; an anonymous
+    // prompt has no uuid, so per-file counting avoids doubling it.
+    const anonLine = user('', early, 'anon') + '\n'
+    // Write the exact anonymous line, scan, then touch mtime without changing size.
+    fs.writeFileSync(pFile, anonLine)
+    pa = pStore.scan(pRoot, now)
+    const beforeAnon = pa.prompts
+    fs.utimesSync(pFile, new Date(now + 1000), new Date(now + 1000))
+    pa = pStore.scan(pRoot, now)
+    assert.strictEqual(pa.prompts, beforeAnon, 'anonymous prompt counted once after mtime change')
+
+    // Day rollover resets the cache and drops yesterday's files.
+    const tomorrow = now + 86400000
+    const next = pStore.scan(pRoot, tomorrow)
+    assert.deepStrictEqual(next, { period: 'today', prompts: 0, tokens: 0, totalPrompts: 0, accounts: 0 })
+    const reloaded = JSON.parse(fs.readFileSync(pCacheUrl, 'utf8'))
+    assert.deepStrictEqual(Object.keys(reloaded.files), [])
+    assert.deepStrictEqual(Object.keys(reloaded.prompts), [])
+
+    // A trailing line still being written is not consumed until whole.
+    const partialRoot = path.join(root, 'partial')
+    fs.mkdirSync(partialRoot, { recursive: true })
+    const partialFile = path.join(partialRoot, 's.jsonl')
+    const whole = user('q1', early, 'whole')
+    const half = user('q2', early, 'half')
+    fs.writeFileSync(partialFile, whole + '\n' + half.slice(0, 30))
+    const partialStore = new CH.ClaudeActivityStore('')
+    assert.strictEqual(partialStore.scan(partialRoot, now).prompts, 1)
+    fs.writeFileSync(partialFile, whole + '\n' + half + '\n')
+    assert.strictEqual(partialStore.scan(partialRoot, now).prompts, 2)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
   }
 })
 

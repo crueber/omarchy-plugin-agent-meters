@@ -100,6 +100,10 @@ Panel {
   readonly property var settingsTabNames: ["General", "Agents", "Thresholds", "Advanced", "About"]
   // The agent list's scroll position, restored when Settings closes.
   property real agentsScrollY: 0
+  // Settings -> Agents drag-to-reorder state.
+  property string settingsDragId: ""
+  property real settingsDragPointerY: 0
+  property int settingsDropIndex: -1
 
   // Select a settings page and bring its first row into view. Tab/Backtab
   // cycle the pages while the panel has the keyboard.
@@ -129,7 +133,10 @@ Panel {
   }
   // The management key is transient: leaving the Advanced tab clears the
   // draft and the reveal state, so it cannot reappear on returning.
-  onSettingsTabChanged: if (root.settingsTab !== 3) root.cancelKeyEdit()
+  onSettingsTabChanged: {
+    if (root.settingsTab !== 3) root.cancelKeyEdit()
+    if (root.settingsTab !== 1) root.cancelSettingsDrag()
+  }
   // The field takes keyboard focus while the editor is open; give it back to
   // the panel when the editor closes, or Esc and the close key stop working.
   onKeyEditingChanged: if (!keyEditing && opened) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -213,21 +220,6 @@ Panel {
   readonly property string cacheDir: root.cacheHome + "/agent-meters"
   readonly property string cachePath: root.cacheDir + "/usage.json"
 
-  readonly property string heroDetail: {
-    var top = null
-    var cap = 100
-    for (var i = 0; i < visibleProviders.length; i++) {
-      var list = Model.windowsFor(visibleProviders[i], history, warnPercent, criticalPercent, orOptions)
-      for (var j = 0; j < list.length; j++) {
-        if (list[j].mode !== "meter") continue
-        if (top === null || list[j].percent > top) {
-          top = list[j].percent
-          cap = list[j].percentCap || 100
-        }
-      }
-    }
-    return top === null ? "" : Model.percentText(top, cap)
-  }
   readonly property string heroMeta: {
     var parts = []
     if (availableProviders.length > 0) parts.push(availableProviders.length + (availableProviders.length === 1 ? " agent" : " agents"))
@@ -394,6 +386,87 @@ Panel {
     root.providerOrder = order.join(",")
     root.runOrderCommand(["/bin/sh", "-lc",
       "omarchy bar set " + Model.shellQuote(root.moduleName) + " providerOrder " + Model.shellQuote(root.providerOrder)])
+  }
+
+  function resetProviderOrder() {
+    root.providerOrder = ""
+    root.runOrderCommand(["/bin/sh", "-lc",
+      "omarchy bar set " + Model.shellQuote(root.moduleName) + " providerOrder " + Model.shellQuote("")])
+  }
+
+  // Settings -> Agents drag ordering uses the same order model as the panel
+  // list, over every detected agent (including hidden ones).
+  function settingsIndex(id) {
+    for (var i = 0; i < root.settingsProviders.length; i++) {
+      if (root.settingsProviders[i].id === id) return i
+    }
+    return -1
+  }
+
+  function settingsDropAt(y) {
+    var count = settingsAgentRepeater ? settingsAgentRepeater.count : 0
+    for (var i = 0; i < count; i++) {
+      var item = settingsAgentRepeater.itemAt(i)
+      if (item && y < item.y + item.height / 2) return i
+    }
+    return count
+  }
+
+  function startSettingsDrag(id, source, mouse) {
+    if (id === "" || !settingsAgentList) return
+    var point = source.mapToItem(settingsAgentList, mouse.x, mouse.y)
+    root.settingsDragId = id
+    root.settingsDragPointerY = point.y
+    root.settingsDropIndex = settingsIndex(id)
+  }
+
+  function updateSettingsDrag(source, mouse) {
+    if (root.settingsDragId === "" || !settingsAgentList) return
+    var point = source.mapToItem(settingsAgentList, mouse.x, mouse.y)
+    root.settingsDragPointerY = point.y
+    root.settingsDropIndex = settingsDropAt(point.y)
+  }
+
+  function endSettingsDrag() {
+    if (root.settingsDragId === "") return
+    var id = root.settingsDragId
+    var ids = []
+    for (var i = 0; i < root.settingsProviders.length; i++) ids.push(root.settingsProviders[i].id)
+    var from = ids.indexOf(id)
+    if (from >= 0 && root.settingsDropIndex >= 0) {
+      var to = root.settingsDropIndex
+      if (to > from) to -= 1
+      root.saveProviderOrder(Model.reorderInsert(root.providerOrder, ids, id, to))
+    }
+    root.cancelSettingsDrag()
+  }
+
+  function cancelSettingsDrag() {
+    root.settingsDragId = ""
+    root.settingsDragPointerY = 0
+    root.settingsDropIndex = -1
+  }
+
+  function settingsDropLineY() {
+    if (!settingsAgentList || !panelColumn) return 0
+    var count = settingsAgentRepeater ? settingsAgentRepeater.count : 0
+    if (count === 0) return 0
+    var index = root.settingsDropIndex
+    var y
+    if (index < 0 || index >= count) {
+      var last = settingsAgentRepeater.itemAt(count - 1)
+      y = last ? last.y + last.height + Style.space(3) : 0
+    } else {
+      var item = settingsAgentRepeater.itemAt(index)
+      y = item ? item.y - Style.space(3) : 0
+    }
+    return settingsAgentList.mapToItem(panelColumn, 0, y).y
+  }
+
+  function openCacheFolder() {
+    if (revealCacheProc.running) return
+    revealCacheProc.command = ["xdg-open", root.cacheDir]
+    revealCacheProc.running = true
   }
 
   // The saved order padded with every known agent, so agents that are hidden
@@ -847,7 +920,7 @@ Panel {
   // held, and read every agent again.
   Process {
     id: clearCacheProc
-    command: ["rm", "-f", root.cachePath]
+    command: ["rm", "-f", root.cachePath, root.cacheDir + "/claude-activity.json"]
     onExited: function(exitCode) {
       if (exitCode !== 0) {
         root.cacheMessage = "The cache could not be cleared"
@@ -864,6 +937,13 @@ Panel {
       root.cacheMessage = "Cleared"
       root.clearManualCooldown()
       if (root.pollLeader && !fetchProc.running) root.spawnFetch(false)
+    }
+  }
+
+  Process {
+    id: revealCacheProc
+    onExited: function(exitCode) {
+      if (exitCode !== 0) root.cacheMessage = "The cache folder could not be opened"
     }
   }
 
@@ -998,6 +1078,7 @@ Panel {
 
   onOpenedChanged: if (!opened) {
     root.cancelSectionDrag()
+    root.cancelSettingsDrag()
     root.settingsOpen = false
     root.cancelKeyEdit()
   } else {
@@ -1244,7 +1325,6 @@ Panel {
             width: parent.width
             title: "Agent Meters"
             meta: root.settingsOpen ? "Settings" : root.heroMeta
-            detail: root.settingsOpen ? "" : root.heroDetail
             foreground: root.foreground
             fontFamily: root.fontFamily
 
@@ -1632,15 +1712,45 @@ Panel {
               }
 
               Column {
+                id: settingsAgentList
                 width: parent.width
                 spacing: Style.space(6)
 
                 Repeater {
+                  id: settingsAgentRepeater
                   model: root.settingsProviders
 
                   delegate: Row {
                     width: parent.width
-                    spacing: Style.space(8)
+                    spacing: Style.space(6)
+
+                    Item {
+                      id: settingsGripWrap
+                      width: Style.space(18)
+                      height: Style.space(22)
+                      anchors.verticalCenter: parent.verticalCenter
+
+                      Text {
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        text: "⠿"
+                        color: root.dim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.body
+                      }
+
+                      MouseArea {
+                        id: settingsAgentGrip
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        preventStealing: true
+                        cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                        onPressed: function(mouse) { root.startSettingsDrag(modelData.id, settingsAgentGrip, mouse) }
+                        onPositionChanged: function(mouse) { if (pressed) root.updateSettingsDrag(settingsAgentGrip, mouse) }
+                        onReleased: function(mouse) { root.endSettingsDrag() }
+                        onCanceled: root.cancelSettingsDrag()
+                      }
+                    }
 
                     ProviderMark {
                       id: toggleMark
@@ -1652,7 +1762,8 @@ Panel {
 
                     Text {
                       textFormat: Text.PlainText
-                      width: Math.max(0, parent.width - toggleMark.width - showToggle.width - parent.spacing * 2)
+                      width: Math.max(0, parent.width - settingsGripWrap.width - toggleMark.width
+                        - showToggle.width - parent.spacing * 3)
                       anchors.verticalCenter: parent.verticalCenter
                       text: modelData.name + (modelData.available === false ? "  ·  not set up" : "")
                       color: root.foreground
@@ -1674,12 +1785,28 @@ Panel {
                 }
               }
 
-              SettingsCaption {
-                text: "Turning an agent off hides it from both the bar and the panel; switch it back on here. Agents with no plan, key or usage stay out automatically."
-              }
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
 
-              SettingsCaption {
-                text: "Order: drag an agent's row in the panel's agent list (the ⠿ handle) to change where it appears in the bar and the panel."
+                SettingsCaption {
+                  width: Math.max(0, parent.width - resetOrderButton.width - parent.spacing)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Drag the ⠿ handle to reorder agents, or drag a row in the panel's agent list. Turning an agent off hides it from both the bar and the panel; switch it back on here. Agents with no plan, key or usage stay out automatically."
+                }
+
+                Button {
+                  id: resetOrderButton
+                  text: "Reset Order"
+                  bordered: true
+                  foreground: root.foreground
+                  accent: Commons.Color.accent
+                  fontFamily: root.fontFamily
+                  enabled: root.providerOrder !== ""
+                  opacity: enabled ? 1 : 0.5
+                  anchors.verticalCenter: parent.verticalCenter
+                  onClicked: root.resetProviderOrder()
+                }
               }
             }
 
@@ -1711,8 +1838,8 @@ Panel {
 
                 Repeater {
                   model: [
-                    { label: "How full they are", value: false },
-                    { label: "Their pace", value: true }
+                    { label: "Their pace", value: true },
+                    { label: "How full they are", value: false }
                   ]
 
                   delegate: Rectangle {
@@ -1857,7 +1984,8 @@ Panel {
 
                 TextField {
                   id: warningColorField
-                  width: Math.max(0, parent.width - warningColorLabel.width - warningSwatch.width - parent.spacing * 2)
+                  width: Math.max(0, parent.width - warningColorLabel.width - warningSwatch.width
+                    - warningColorReset.width - parent.spacing * 3)
                   anchors.verticalCenter: parent.verticalCenter
                   text: root.warningColor
                   placeholderText: "theme"
@@ -1891,6 +2019,20 @@ Panel {
                   border.width: 1
                   border.color: root.track
                 }
+
+                PanelActionButton {
+                  id: warningColorReset
+                  iconText: "󰆴"
+                  tooltipText: "Use the theme default"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  enabled: root.warningColor !== ""
+                  anchors.verticalCenter: parent.verticalCenter
+                  onClicked: {
+                    warningColorField.text = ""
+                    root.saveColor("warningColor", "")
+                  }
+                }
               }
 
               Row {
@@ -1910,7 +2052,8 @@ Panel {
 
                 TextField {
                   id: criticalColorField
-                  width: Math.max(0, parent.width - criticalColorLabel.width - criticalSwatch.width - parent.spacing * 2)
+                  width: Math.max(0, parent.width - criticalColorLabel.width - criticalSwatch.width
+                    - criticalColorReset.width - parent.spacing * 3)
                   anchors.verticalCenter: parent.verticalCenter
                   text: root.criticalColor
                   placeholderText: "theme"
@@ -1943,6 +2086,20 @@ Panel {
                   color: root.stateColor("critical")
                   border.width: 1
                   border.color: root.track
+                }
+
+                PanelActionButton {
+                  id: criticalColorReset
+                  iconText: "󰆴"
+                  tooltipText: "Use the theme default"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  enabled: root.criticalColor !== ""
+                  anchors.verticalCenter: parent.verticalCenter
+                  onClicked: {
+                    criticalColorField.text = ""
+                    root.saveColor("criticalColor", "")
+                  }
                 }
               }
 
@@ -2221,6 +2378,7 @@ Panel {
                 value: root.grokHome
                 settingKey: "grokHome"
                 placeholder: "~/.grok"
+                directory: true
               }
 
               PathFieldRow {
@@ -2228,6 +2386,7 @@ Panel {
                 value: root.botHome
                 settingKey: "botHome"
                 placeholder: "~/.config/Grok Bot/…"
+                directory: true
               }
 
               PathFieldRow {
@@ -2235,6 +2394,7 @@ Panel {
                 value: root.antigravityHome
                 settingKey: "antigravityHome"
                 placeholder: "~/.gemini/antigravity-cli"
+                directory: true
               }
 
               PathFieldRow {
@@ -2297,6 +2457,15 @@ Panel {
                 spacing: Style.space(4)
 
                 PanelActionButton {
+                  id: revealCacheButton
+                  iconText: "󰉋"
+                  tooltipText: "Open the cache folder"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.openCacheFolder()
+                }
+
+                PanelActionButton {
                   id: clearCacheButton
                   iconText: "󰆴"
                   tooltipText: "Clear the cache"
@@ -2320,7 +2489,8 @@ Panel {
                 Text {
                   textFormat: Text.PlainText
                   anchors.verticalCenter: parent.verticalCenter
-                  width: Math.max(0, parent.width - clearCacheButton.width - refreshCacheButton.width - parent.spacing * 2)
+                  width: Math.max(0, parent.width - revealCacheButton.width - clearCacheButton.width
+                    - refreshCacheButton.width - parent.spacing * 3)
                   text: root.cacheMessage
                   visible: text !== ""
                   color: root.dim
@@ -2331,7 +2501,7 @@ Panel {
               }
 
               SettingsCaption {
-                text: "Clears the displayed numbers, reset times and pace readings, then reads every agent again. The cache holds no keys, prompts or tokens."
+                text: "Clears the displayed numbers, reset times, pace readings and Claude's transcript scan, then reads every agent again. The cache holds no keys, prompts or tokens."
               }
             }
 
@@ -2361,7 +2531,7 @@ Panel {
               Text {
                 textFormat: Text.PlainText
                 width: parent.width
-                text: "Version 1.4.0"
+                text: "Version 1.5.0"
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
@@ -2439,6 +2609,18 @@ Panel {
           radius: 1
           color: Commons.Color.accent
           y: root.dropLineY()
+          z: 20
+        }
+
+        Rectangle {
+          id: settingsDropLine
+          visible: root.settingsOpen && root.settingsDragId !== ""
+          x: Style.space(4)
+          width: panelFlick.width - Style.space(8)
+          height: 2
+          radius: 1
+          color: Commons.Color.accent
+          y: root.settingsDropLineY()
           z: 20
         }
 
@@ -2648,7 +2830,8 @@ Panel {
   }
 
   // An optional path or command on the Advanced page; writes on Enter or when
-  // the field loses focus.
+  // the field loses focus. The choose button opens a file/folder picker when
+  // zenity or kdialog is available.
   component PathFieldRow: Row {
     id: pathRow
 
@@ -2656,6 +2839,7 @@ Panel {
     property string value: ""
     property string placeholder: ""
     property string settingKey: ""
+    property bool directory: false
 
     width: parent ? parent.width : 0
     spacing: Style.space(6)
@@ -2665,9 +2849,39 @@ Panel {
       if (next !== pathRow.value) root.saveSetting(pathRow.settingKey, next)
     }
 
+    function choose() {
+      if (chooseProc.running) return
+      chooseProc.picked = ""
+      var script = pathRow.directory
+        ? "if command -v zenity >/dev/null 2>&1; then exec zenity --file-selection --directory --title='Choose a folder' 2>/dev/null; " +
+          "elif command -v kdialog >/dev/null 2>&1; then exec kdialog --getexistingdirectory \"$HOME\" 2>/dev/null; else exit 127; fi"
+        : "if command -v zenity >/dev/null 2>&1; then exec zenity --file-selection --title='Choose a file' 2>/dev/null; " +
+          "elif command -v kdialog >/dev/null 2>&1; then exec kdialog --getopenfilename \"$HOME\" 2>/dev/null; else exit 127; fi"
+      chooseProc.command = ["/bin/sh", "-lc", script]
+      chooseProc.running = true
+    }
+
+    Process {
+      id: chooseProc
+      property string picked: ""
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: chooseProc.picked = text.trim()
+      }
+      stderr: StdioCollector {}
+      onExited: function(exitCode) {
+        var picked = String(chooseProc.picked || "").trim()
+        chooseProc.picked = ""
+        if (exitCode !== 0 || picked === "") return
+        pathField.text = picked
+        pathRow.persist()
+      }
+    }
+
     Text {
+      id: pathLabel
       textFormat: Text.PlainText
-      width: Math.max(0, Math.round(parent.width * 0.38))
+      width: Math.max(0, Math.round(parent.width * 0.34))
       anchors.verticalCenter: parent.verticalCenter
       text: pathRow.label
       color: root.foreground
@@ -2678,7 +2892,7 @@ Panel {
 
     TextField {
       id: pathField
-      width: Math.max(0, parent.width - Math.round(parent.width * 0.38) - parent.spacing)
+      width: Math.max(0, parent.width - pathLabel.width - chooseButton.width - parent.spacing * 2)
       text: pathRow.value
       placeholderText: pathRow.placeholder
       foreground: root.foreground
@@ -2699,6 +2913,16 @@ Panel {
         pathField.text = pathRow.value
         keyCatcher.forceActiveFocus()
       }
+    }
+
+    PanelActionButton {
+      id: chooseButton
+      iconText: "󰉋"
+      tooltipText: pathRow.directory ? "Choose a folder" : "Choose a file"
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+      anchors.verticalCenter: parent.verticalCenter
+      onClicked: pathRow.choose()
     }
   }
 

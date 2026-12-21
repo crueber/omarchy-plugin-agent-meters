@@ -530,9 +530,11 @@ test('caps provider lists and keeps one entry per agent', function() {
 })
 
 test('management key status text names the source, never the key', function() {
-  assert.strictEqual(M.managementKeyText(accountProvider()), 'Management key: set (Secret Service)')
-  assert.strictEqual(M.managementKeyText(accountProvider({ keySource: 'file' })), 'Management key: set (file)')
-  assert.strictEqual(M.managementKeyText(accountProvider({ keySource: 'env' })), 'Management key: set (env)')
+  assert.strictEqual(M.managementKeyText(accountProvider()), 'Management key: set (Secret Service) · Verified · 6 keys')
+  assert.strictEqual(M.managementKeyText(accountProvider({ keySource: 'file' })), 'Management key: set (file) · Verified · 6 keys')
+  assert.strictEqual(M.managementKeyText(accountProvider({ keySource: 'env' })), 'Management key: set (env) · Verified · 6 keys')
+  assert.strictEqual(M.managementKeyText(accountProvider({ money: null, error: 'OpenRouter rejected the management key (HTTP 401)' })),
+    'Management key: set (Secret Service) · OpenRouter rejected the management key (HTTP 401)')
   assert.ok(M.managementKeyText(provider({ id: 'openrouter' })).indexOf('Management key: not set') === 0)
   assert.strictEqual(M.managementKeyText(provider({ id: 'claude' })), '')
 })

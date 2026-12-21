@@ -21,6 +21,7 @@ const https = require('https')
 const path = require('path')
 const grokHelper = require('./grok.js')
 const antigravityHelper = require('./antigravity.js')
+const claudeHelper = require('./claude.js')
 
 const MAX_BODY = 1024 * 1024
 const MAX_HTTP_REQUEST_BODY = 16 * 1024
@@ -39,6 +40,7 @@ const DIRECT_EXPIRY_MARGIN_MS = 60000
 // looks plausible.
 const USAGE_HOSTS = new Set([
   'openrouter.ai',
+  'api.anthropic.com',
   'chatgpt.com',
   'cli-chat-proxy.grok.com',
   'opencode.ai',
@@ -238,44 +240,54 @@ function activityOf(record) {
 
 // ------------------------------------------------------------------- Claude
 
-// A limit's own window length: the four known keys first, then the window a
-// scoped allowance names in its label ("Fable Weekly"). A flat bucket that
-// names no window carries no length.
-function claudeWindowMs(key, label, resetsAt) {
-  if (key === 'session') return SESSION_MS
-  if (key === 'weekly') return WEEK_MS
-  if (key === 'monthly') return monthMs(resetsAt)
-  const lower = String(label || '').toLowerCase()
-  if (lower.indexOf('session') >= 0 || lower.indexOf('5-hour') >= 0) return SESSION_MS
-  if (lower.indexOf('week') >= 0) return WEEK_MS
-  if (lower.indexOf('month') >= 0) return monthMs(resetsAt)
-  return 0
-}
-
-function claudeLimit(entry, scale) {
-  const label = plain(entry && entry.label, 80)
+// A record limit's own window length: the account-level keys first, then a
+// model-scoped label's window suffix ("Fable Weekly", "Opus Session",
+// "Sonnet Monthly"). A label with no window carries no length.
+function claudeRecordLimit(entry, scale) {
+  const label = plain(entry && entry.label, 80).trim()
   const lower = label.toLowerCase()
   const percent = clamp((number(entry && entry.percent) || 0) * scale, 0, 100)
   const resetsAt = dateMs(entry && entry.resetsAt)
-  let key = 'other'
-  let short = label || 'limit'
+  const stale = entry && entry.stale === true
+  let key = ''
+  let short = ''
   let detail = label
-  if (lower.indexOf('session') >= 0 || lower.indexOf('5-hour') >= 0) {
+  let windowMs = 0
+
+  if (lower === 'session (5-hour)' || lower === '5-hour session' || lower === 'session' ||
+      lower === '5-hour' || lower === '5h session') {
     key = 'session'
     short = '5h'
     detail = 'Session (5-hour)'
-  } else if (lower.indexOf('fable') >= 0) {
-    key = 'fable'
-    short = 'fable'
-    detail = label || 'Fable'
-  } else if (lower.indexOf('week') >= 0) {
+    windowMs = SESSION_MS
+  } else if (lower === 'weekly (7-day)' || lower === 'weekly' || lower === '7-day' ||
+      lower === 'week' || lower === '7d') {
     key = 'weekly'
     short = '7d'
     detail = 'Weekly (7-day)'
-  } else if (lower.indexOf('month') >= 0) {
+    windowMs = WEEK_MS
+  } else if (lower === 'monthly' || lower === 'month' || lower === '1m') {
     key = 'monthly'
     short = '1m'
     detail = label || 'Monthly'
+    windowMs = monthMs(resetsAt)
+  } else {
+    const match = /^(.*?)\s+(Weekly|Session|Monthly)$/i.exec(label)
+    const model = match ? match[1].trim() : label
+    const window = match ? match[2].charAt(0).toUpperCase() + match[2].slice(1).toLowerCase() : ''
+    if (model === '') {
+      key = 'other'
+      short = 'limit'
+      detail = label || 'Limit'
+    } else {
+      key = claudeHelper.slug(model)
+      if (window !== '' && window !== 'Weekly') key += '-' + window.toLowerCase()
+      short = plain(model.toLowerCase().slice(0, 12), 12)
+      detail = window === '' ? model : model + ' ' + window
+      if (window === 'Session') windowMs = SESSION_MS
+      else if (window === 'Weekly') windowMs = WEEK_MS
+      else if (window === 'Monthly') windowMs = monthMs(resetsAt)
+    }
   }
   return {
     key: key,
@@ -284,23 +296,96 @@ function claudeLimit(entry, scale) {
     detail: detail,
     percent: percent,
     resetsAt: resetsAt,
-    stale: entry && entry.stale === true,
-    windowMs: windowLength(claudeWindowMs(key, label, resetsAt))
+    stale: stale,
+    windowMs: windowLength(windowMs)
   }
 }
 
-const CLAUDE_ORDER = { session: 0, weekly: 1, fable: 2, monthly: 3, other: 4 }
-
-function claudeRank(key) {
-  const rank = CLAUDE_ORDER[key]
-  return rank === undefined ? 9 : rank
+function claudeRank(limit) {
+  if (limit.key === 'session') return 0
+  if (limit.key === 'weekly') return 1
+  if (limit.key === 'monthly' || /-monthly$/.test(limit.key)) return 3
+  if (limit.key === 'other' || limit.key === '') return 4
+  return 2
 }
 
-function collectClaude() {
-  const command = argValue('--claude') || 'omarchy-agent-usage-claude'
-  let record = runJson(command, ['--limits-only'])
-  if (!record) record = usageRecord('claude')
+function claudeRecordLimits(record) {
+  const list = record && Array.isArray(record.limits) ? record.limits : []
+  const scale = list.some(function(entry) { return (number(entry && entry.percent) || 0) > 1.5 }) ? 1 : 100
+  const seen = {}
+  const limits = []
+  for (const entry of list) {
+    if (!entry || number(entry.percent) === null) continue
+    const limit = claudeRecordLimit(entry, scale)
+    if (limit.key === '' || seen[limit.key]) continue
+    seen[limit.key] = true
+    limits.push(limit)
+  }
+  return limits.map(function(limit, index) { return { limit: limit, index: index } })
+    .sort(function(a, b) {
+      const ar = claudeRank(a.limit), br = claudeRank(b.limit)
+      return ar !== br ? ar - br : a.index - b.index
+    })
+    .map(function(entry) { return entry.limit })
+}
 
+// Direct first: `GET https://api.anthropic.com/api/oauth/usage` with Claude
+// Code's saved sign-in from `<CLAUDE_CONFIG_DIR or ~/.claude>/.credentials.json`
+// (read-only, never renewed). Returns `{ limits }` on a usable answer, else a
+// classified failure for the record fallback / standalone status.
+async function fetchClaudeDirect(creds, now) {
+  const headers = {
+    Authorization: 'Bearer ' + creds.accessToken,
+    'anthropic-beta': 'oauth-2025-04-20',
+    Accept: 'application/json',
+    'User-Agent': COLLECTOR_USER_AGENT
+  }
+  const res = await httpsRequest('GET', claudeHelper.USAGE_ENDPOINT, headers, null, null, creds.accessToken)
+  if (res.transport) return { failure: 'transport', message: res.transport }
+  if (res.status === 401 || res.status === 403) return { failure: 'refused', status: res.status }
+  if (res.status === 429) {
+    return { failure: 'rate-limited', retryAfter: res.headers && res.headers['retry-after'] ? res.headers['retry-after'] : '' }
+  }
+  if (!(res.status >= 200 && res.status < 300)) return { failure: 'status', status: res.status }
+  if (!res.doc || typeof res.doc !== 'object' || Array.isArray(res.doc)) return { failure: 'invalid' }
+  const limits = claudeHelper.limitsFromPayload(res.doc)
+  if (limits.length === 0) return { failure: 'empty' }
+  return { limits: limits }
+}
+
+function applyClaudeFailure(provider, failure) {
+  if (!failure) return
+  if (failure.failure === 'refused') {
+    provider.status = 'Sign-in expired'
+    provider.hint = claudeHelper.REFUSED_HELP
+    return
+  }
+  if (failure.failure === 'rate-limited') {
+    provider.error = 'rate limited'
+    const retry = failure.retryAfter ? ' (retry after ' + Number(failure.retryAfter) + 's)' : ''
+    provider.hint = "Anthropic's usage endpoint is rate limiting checks right now" + retry +
+      '. Local Claude Code stats are still shown.'
+    return
+  }
+  if (failure.failure === 'transport') {
+    provider.error = "Couldn't reach Anthropic's usage endpoint"
+    provider.hint = 'Retrying shortly. Local Claude Code stats are still shown.'
+    return
+  }
+  if (failure.failure === 'invalid') {
+    provider.error = "Anthropic's usage endpoint returned an invalid answer"
+    return
+  }
+  if (failure.failure === 'empty') {
+    provider.error = "Anthropic's usage endpoint returned no limits"
+    provider.status = 'Claude limits unavailable'
+    return
+  }
+  provider.error = "Anthropic's usage endpoint returned status " + Number(failure.status || 0)
+}
+
+async function collectClaude() {
+  const now = nowMs()
   const provider = {
     id: 'claude',
     name: 'Claude',
@@ -311,30 +396,82 @@ function collectClaude() {
     error: '',
     source: 'omarchy-agent-usage',
     limits: [],
-    activity: activityOf(record),
+    activity: claudeHelper.emptyActivity(),
     money: null,
     budgets: []
   }
-  if (!record) {
-    provider.error = 'Claude usage record not found'
+
+  // Today's prompts and tokens from Claude Code's transcripts, incremental
+  // across refreshes. The Omarchy record may carry extra sources; use its
+  // activity when it has any, else the transcript scan.
+  const scanned = claudeHelper.activityToday(now)
+  provider.activity = scanned
+
+  const creds = claudeHelper.readCredentials()
+  const statusInfo = claudeHelper.credentialStatus(creds, now)
+  let directFailure = null
+  if (creds && creds.accessToken && statusInfo.status === '') {
+    const direct = await fetchClaudeDirect(creds, now)
+    if (direct.limits) {
+      provider.source = 'anthropic-oauth'
+      provider.tier = claudeHelper.tierLabel(creds)
+      provider.limits = direct.limits
+      provider.readAt = now
+      provider.available = provider.limits.length > 0 || provider.tier !== ''
+      return provider
+    }
+    directFailure = direct
+  }
+
+  // Fall back to Omarchy's Claude collector and its display-ready record.
+  const command = argValue('--claude') || 'omarchy-agent-usage-claude'
+  let record = runJson(command, ['--limits-only'])
+  if (!record) record = usageRecord('claude')
+
+  if (record) {
+    const limits = claudeRecordLimits(record)
+    const recordActivity = activityOf(record)
+    provider.tier = plain(record.tierLabel, 60) || (creds ? claudeHelper.tierLabel(creds) : '')
+    provider.status = plain(record.usageStatusText, 120)
+    provider.hint = plain(record.authHelpText, 240)
+    provider.limits = limits
+    if (recordActivity.prompts > 0 || recordActivity.tokens > 0 || recordActivity.totalPrompts > 0 ||
+        recordActivity.accounts > 0) {
+      provider.activity = recordActivity
+    }
+    // A plan with an expired sign-in still belongs in the bar: it tells you why
+    // the meters are empty and where to fix it.
+    provider.available = limits.length > 0 || provider.tier !== ''
     return provider
   }
 
-  const list = Array.isArray(record.limits) ? record.limits : []
-  const scale = list.some(function(entry) { return (number(entry && entry.percent) || 0) > 1.5 }) ? 1 : 100
-  const limits = list
-    .filter(function(entry) { return entry && number(entry.percent) !== null })
-    .map(function(entry) { return claudeLimit(entry, scale) })
-    .sort(function(a, b) { return claudeRank(a.key) - claudeRank(b.key) })
+  // No Omarchy record: report the direct credential state (or a missing
+  // Claude Code config) exactly as The Agentic Apple does.
+  if (creds) {
+    provider.source = 'anthropic-oauth'
+    provider.tier = claudeHelper.tierLabel(creds)
+    if (statusInfo.status !== '') {
+      provider.status = statusInfo.status
+      provider.hint = statusInfo.hint
+    } else {
+      applyClaudeFailure(provider, directFailure)
+    }
+    provider.available = provider.limits.length > 0 || provider.tier !== ''
+    return provider
+  }
 
-  provider.tier = plain(record.tierLabel, 60)
-  provider.status = plain(record.usageStatusText, 120)
-  provider.hint = plain(record.authHelpText, 240)
-  provider.limits = limits
-  provider.activity = activityOf(record)
-  // A plan with an expired sign-in still belongs in the bar: it tells you why
-  // the meters are empty and where to fix it.
-  provider.available = limits.length > 0 || provider.tier !== ''
+  const dir = claudeHelper.configDir()
+  if (dir) {
+    try {
+      if (fs.statSync(dir).isDirectory()) {
+        provider.status = 'Waiting for auth'
+        provider.hint = claudeHelper.AUTH_HELP
+        provider.error = claudeHelper.UNREADABLE
+        return provider
+      }
+    } catch (e) {}
+  }
+  provider.error = 'Claude usage record not found'
   return provider
 }
 
@@ -1337,7 +1474,8 @@ function scrub(message, key) {
   let m = String(message || '')
   if (key) m = m.split(key).join('…')
   if (managementFromEnv.trim()) m = m.split(managementFromEnv.trim()).join('…')
-  m = m.replace(/sk-or-[A-Za-z0-9_\-]{6,}/g, 'sk-or-…').replace(/Bearer\s+\S+/gi, 'Bearer …')
+  m = m.replace(/sk-or-[A-Za-z0-9_\-]{6,}/g, 'sk-or-…').replace(/sk-ant-[A-Za-z0-9_\-]{6,}/g, 'sk-ant-…')
+    .replace(/Bearer\s+\S+/gi, 'Bearer …')
   return plain(m.trim(), 240)
 }
 

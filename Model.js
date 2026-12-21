@@ -1506,16 +1506,20 @@ function baselineArg(provider) {
   return b.month + ":" + b.months + ":" + b.average.toFixed(4) + ":" + Math.round(b.checkedAt)
 }
 
-// "Management key: set (Secret Service)" / "Management key: not set". The
-// panel's settings view sets and removes it; this line only reports where it
-// came from.
+// "Management key: set (Secret Service) · Verified · 6 keys" /
+// "Management key: set (file) · …error…" / "Management key: not set". The
+// panel's settings view sets and removes it; this line reports where it came
+// from and whether the account read succeeded.
 function managementKeyText(provider) {
   if (!provider || provider.id !== "openrouter") return ""
   var names = { "env": "env", "secret-service": "Secret Service", "file": "file" }
   var source = names[provider.keySource] || ""
   if (source === "") return "Management key: not set"
-  if (provider.source === "openrouter-management" && provider.money === null && provider.error !== "") {
-    return "Management key: " + source + " (not usable)"
+  if (provider.source === "openrouter-management") {
+    if (provider.error !== "") return "Management key: set (" + source + ") · " + plain(provider.error, 140)
+    if (provider.money !== null && String(provider.status || "") !== "") {
+      return "Management key: set (" + source + ") · Verified · " + plain(provider.status, 40)
+    }
   }
   return "Management key: set (" + source + ")"
 }

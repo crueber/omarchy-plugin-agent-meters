@@ -23,6 +23,10 @@ out of the bar.
   authenticated HTTPS request, tries direct-first HTTPS reads where supported,
   and normalizes every provider to `{ id, name, available, tier, status, hint,
   error, source, limits[], activity, money, budgets[] }`.
+- `scripts/claude.js` — Claude helper: saved OAuth credential read (never
+  refreshed), usage payload → session/weekly/model-scoped limits, incremental
+  transcript activity scan and cache (`~/.cache/agent-meters/claude-activity.json`,
+  offsets/counts/hashes only).
 - `scripts/grok.js` — Grok log/session/Bot reader (also required by
   `collect.js`); reports a Grok Bot-only reading (`source: "grok-bot"`) with
   only the Bot meter (no empty 0% placeholder).
@@ -42,17 +46,23 @@ out of the bar.
 
 | Provider | Source |
 | --- | --- |
-| Claude | `omarchy-agent-usage-claude --limits-only`, falling back to `~/.local/state/omarchy/agents/usage/claude.json` |
+| Claude | Direct first: `<CLAUDE_CONFIG_DIR or ~/.claude>/.credentials.json` OAuth access token (read-only, unexpired) → `GET https://api.anthropic.com/api/oauth/usage` (`anthropic-beta: oauth-2025-04-20`), plan label from `~/.claude.json`/`.credentials.json`; activity from `projects/**/*.jsonl`; falls back to `omarchy-agent-usage-claude --limits-only` and `~/.local/state/omarchy/agents/usage/claude.json` |
 | Codex | Direct first: `$CODEX_HOME/auth.json` ChatGPT JWT (file store, unexpired) → `GET https://chatgpt.com/backend-api/wham/usage`; falls back to `omarchy-agent-usage-codex --limits-only` and `~/.local/state/omarchy/agents/usage/codex.json` |
 | Grok | Direct first: `$GROK_HOME/auth.json` (`https://auth.x.ai`, unexpired) → `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` (tier and `ver` from newest log line); falls back to `scripts/grok.js` over `~/.grok`, Grok Bot `*.blob`, and Omarchy `grok.json` |
 | OpenCode | Direct first: active `opencode` credential from `opencode.db` (`sqlite3 -readonly -json`) → `GET https://opencode.ai/zen/go/v1/usage` + `{server}/api/policies/current-budgets`; falls back to `opencode api --standalone GET /api/experimental/usage/limits` (and plain `api` only when `opencode service status` prints a URL) |
 | Antigravity | Local `language_server` via `ps` + `/proc` sockets → loopback `127.0.0.1` Connect-RPC; else read-only Secret Service (`service=gemini username=antigravity`) or `antigravity-oauth-token` / `oauth_creds.json` under `antigravityHome` / `$ANTIGRAVITY_HOME` / `~/.gemini/antigravity*` → `POST https://daily-cloudcode-pa.googleapis.com/v1internal:{loadCodeAssist,retrieveUserQuotaSummary,fetchAvailableModels,retrieveUserQuota}` (`User-Agent: antigravity/acp/2.0.0`); else when lapsed & renewable (*Limits paused*), `agy -p /usage --output-format json` (at most every 10 min) and re-read credentials |
 | OpenRouter | Management key (`OPENROUTER_MANAGEMENT_KEY` → `secret-tool lookup service agent-meters account openrouter-management` → `$XDG_DATA_HOME/agent-meters/openrouter-management-key`, 0600 in 0700, no symlinks): `/api/v1/keys`, `/api/v1/credits`, `/api/v1/analytics/meta`, `POST /api/v1/analytics/query`. Else `OPENROUTER_API_KEY`, `auth.json`, or `opencode auth export`, then `/api/v1/key` + `/api/v1/credits` |
 
-Claude's three windows arrive as percentages of 1 in Omarchy's record, so the
-collector scales a payload whose values are all ≤ 1.5 by 100. The labels map
-to keys `session`, `weekly`, `fable`, `monthly`; the Fable row is the scoped
-allowance that only Fable spends against.
+Claude's direct payload is already percentages: `five_hour` → `session`,
+`seven_day` → `weekly`, the `limits[]` array's model-scoped entries and
+non-null legacy `seven_day_<model>` buckets → one row per model (key = model
+slug, plus the window when it is not weekly), matching The Agentic Apple's
+`Claude.swift`. Omarchy's record labels carry the same model/window shape
+(`Fable Weekly`, `Opus 5 (1M context) Session`), and its payload is scaled by
+100 when all values are ≤ 1.5. Direct and record paths dedupe by key and rank
+session, weekly, model-scoped, monthly, other. Transcript activity counts typed
+prompts (no tool results/meta/sidechains/local commands) and assistant tokens
+(x4 usage fields) once per message+request in local-day buckets.
 
 Codex comes from its app-server RPC: a window's length names it as Codex's
 `/status` does (`codexWindowSpan`, ±5%: 5 h, day, week, 30 days, 365 days →
@@ -87,8 +97,9 @@ used over the share of its time gone. `Model.pace*` evaluates it;
   `readAt`.
 - **Codex** `windowDurationMins * 60_000`; a seat's spend cap is the month to
   its reset.
-- **Claude** session 5 h, weekly and Fable weekly 7 d, monthly the calendar
-  month to its reset.
+- **Claude** session 5 h, weekly 7 d, model-scoped windows by their window
+  (Session 5 h, Weekly 7 d, Monthly the calendar month to its reset), account
+  monthly the calendar month to its reset.
 - **Antigravity** session/weekly/daily/monthly have windows; model-config
   quotas have none.
 
@@ -99,10 +110,13 @@ sanitized), so the last `paceLockTimePercent` of a window holds its color.
 ## Invariants
 
 1. Never print, cache, renew, or pass a key/token on a command line. Saved
-   agent tokens (OpenRouter, Codex, Grok, OpenCode, Antigravity) are read-only
-   and transient: never refreshed (agents use single-use refresh tokens), sent
-   only in an HTTPS `Authorization` header, and only to a host in `USAGE_HOSTS`
-   (enforced by `httpsRequest`). The OpenRouter management key additionally
+   agent tokens (OpenRouter, Claude, Codex, Grok, OpenCode, Antigravity) are
+   read-only and transient: never refreshed (agents use single-use refresh
+   tokens), sent only in an HTTPS `Authorization` header, and only to a host in
+   `USAGE_HOSTS` (enforced by `httpsRequest`). Claude's saved token comes only
+   from `.credentials.json` under `CLAUDE_CONFIG_DIR`/`~/.claude`; its
+   activity cache holds offsets, counts and hashes, never transcript text.
+   The OpenRouter management key additionally
    never goes into settings, manifest defaults, IPC output, the collector's
    JSON or error text (`scrub`); `collect.js` deletes
    `OPENROUTER_MANAGEMENT_KEY` from its environment before spawning anything.
@@ -198,5 +212,7 @@ omarchy-shell agent-meters text
 and the `paceLocks` cache round-trip; `test-collect.js` should assert each
 provider's `windowMs` and `readAt`.
 
-Cache: `~/.cache/agent-meters/usage.json`; it must contain no key material.
-Logs: `journalctl --user -t omarchy-shell --since "-2 min" | grep -i agent-meters`.
+Cache: `~/.cache/agent-meters/usage.json` and
+`~/.cache/agent-meters/claude-activity.json`; neither may contain key material
+or prompt text, and Clear Cache removes both. The Claude activity cache is
+`0700` directory/`0600` file. Logs: `journalctl --user -t omarchy-shell --since "-2 min" | grep -i agent-meters`.

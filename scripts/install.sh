@@ -23,6 +23,7 @@ for file in "$repo_dir"/marks/*.qml; do
   install -m 0644 "$file" "$dest/marks/"
 done
 install -m 0755 "$repo_dir/scripts/collect.js" "$dest/scripts/collect.js"
+install -m 0755 "$repo_dir/scripts/claude.js" "$dest/scripts/claude.js"
 install -m 0755 "$repo_dir/scripts/grok.js" "$dest/scripts/grok.js"
 install -m 0755 "$repo_dir/scripts/antigravity.js" "$dest/scripts/antigravity.js"
 install -m 0755 "$repo_dir/scripts/set-management-key.sh" "$dest/scripts/set-management-key.sh"

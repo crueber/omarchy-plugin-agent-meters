@@ -2,11 +2,11 @@
   "schemaVersion": 1,
   "id": "crueber.agent-meters",
   "name": "Agent Meters",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "Chris Rueber",
   "license": "MIT",
   "homepage": "https://github.com/crueber/omarchy-plugin-agent-meters",
-  "description": "One Omarchy bar widget for every AI agent you actually use: OpenRouter, OpenCode, Grok, Codex, Claude and Antigravity, each with its own mark, limit meters and pace thresholds. Agents you have no subscription or key for stay out of the bar.",
+  "description": "One Omarchy bar widget for every AI agent you actually use: OpenRouter, OpenCode, Grok, Codex, Claude and Antigravity, each with its own mark, limit meters and pace thresholds. Claude is read directly from its saved sign-in first; agents you have no subscription or key for stay out of the bar.",
   "kinds": [
     "bar-widget"
   ],
@@ -80,7 +80,7 @@
         "type": "boolean",
         "label": "Show Claude when signed in",
         "defaultValue": true,
-        "description": "Claude appears only when Claude Code has a plan or usage on this machine."
+        "description": "Claude appears when Claude Code is signed in with a plan or has saved usage on this machine (its saved sign-in is read directly first, then Omarchy's Claude record)."
       },
       {
         "key": "showGrok",

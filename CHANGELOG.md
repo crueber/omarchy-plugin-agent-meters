@@ -1,7 +1,34 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 — 2026-12-20
 
+- **Claude asks Anthropic directly first.** The collector reads Claude Code's
+  saved sign-in (`~/.claude/.credentials.json`, or under `CLAUDE_CONFIG_DIR`),
+  asks `GET https://api.anthropic.com/api/oauth/usage` with it (read-only,
+  never renewed) and falls back to `omarchy-agent-usage-claude --limits-only`
+  / `~/.local/state/omarchy/agents/usage/claude.json`. The plan label comes
+  from Claude Code's profile (`~/.claude.json`) or the credentials, and the
+  token never reaches the output or cache.
+- **Every model-scoped Claude allowance gets its own row.** Both the direct
+  `limits[]` array and legacy `seven_day_<model>` buckets map to unique
+  slugged keys (`Session`, `Weekly`, `Opus 5 (1M context) Weekly`, `Fable
+  Weekly`, …), deduplicated and ranked after the account windows. The Omarchy
+  record path uses the same mapping.
+- **Claude's today activity is scanned from its own transcripts.** Typed
+  prompts and assistant tokens under `~/.claude/projects/**/*.jsonl` are
+  counted incrementally (local day, tool results/meta/subagents/local commands
+  excluded, replies deduplicated), kept in
+  `~/.cache/agent-meters/claude-activity.json` (0700/0600) with only offsets,
+  counts and 64-bit hashes — no prompt text or message ids. Omarchy's record
+  activity still wins when present; cache clearing removes this file too.
+- **Settings parity with The Agentic Apple.** Settings → Agents now has a drag
+  handle per row and **Reset Order**; Thresholds lists **Their pace** first
+  and each color has a **Use Default** button; every path/command field has a
+  picker button (zenity or kdialog); Advanced can open the cache folder; the
+  management key status reports the verified key count or the failure reason.
+- **No more percentage in the panel header.** The single highest window across
+  all agents read like an overall total and made one full window say 100%;
+  each agent's own percentage stays beside its name.
 - **Codex and ChatGPT share one allowance.** Since December 2026, OpenAI
   counts ChatGPT and Codex use against the same limits on Plus, Pro and
   Business. On those plans the Codex row now reads *Plus · shared with

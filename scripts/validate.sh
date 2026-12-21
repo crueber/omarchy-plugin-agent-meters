@@ -22,7 +22,7 @@ jq -e '
 for file in Panel.qml ProviderMark.qml Model.js README.md SECURITY.md LICENSE \
   marks/AntigravityMark.qml marks/ClaudeMark.qml marks/CodexMark.qml marks/GrokMark.qml \
   marks/OpencodeMark.qml marks/OpenRouterMark.qml \
-  scripts/collect.js scripts/grok.js scripts/antigravity.js scripts/set-management-key.sh; do
+  scripts/collect.js scripts/claude.js scripts/grok.js scripts/antigravity.js scripts/set-management-key.sh; do
   test -f "$file" || {
     echo "missing required file: $file" >&2
     exit 1
@@ -30,6 +30,7 @@ for file in Panel.qml ProviderMark.qml Model.js README.md SECURITY.md LICENSE \
 done
 
 node --check scripts/collect.js
+node --check scripts/claude.js
 node --check scripts/grok.js
 node --check scripts/antigravity.js
 bash -n scripts/set-management-key.sh

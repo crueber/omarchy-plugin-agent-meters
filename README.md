@@ -48,7 +48,7 @@ individual plugins remain available if you prefer one agent per widget.
 | **OpenCode** | OpenCode mark + up to three meters | 5-hour session, weekly, monthly, Console budgets, today's activity |
 | **Grok** | Grok mark + plan and Bot meters | Weekly or monthly plan limit, Grok Bot's separate weekly allowance, this week's local activity |
 | **Codex** | Codex mark + up to three meters | Session, weekly (shared with ChatGPT on Plus, Pro and Business), monthly, code review, model-scoped allowances, a Business seat's spend cap |
-| **Claude** | Anthropic asterisk + up to three meters | Session (5-hour), weekly (7-day), model-scoped allowances such as Fable weekly, today's activity |
+| **Claude** | Anthropic asterisk + up to three meters | Session (5-hour), weekly (7-day), any model-scoped allowance (such as Fable weekly), today's activity |
 | **Antigravity** | Antigravity arch + up to three meters | Session (5-hour), weekly (7-day), third-party quota buckets when used |
 
 Every agent gets:
@@ -86,9 +86,11 @@ says. The bar only draws the agents that pass:
   December 2026, Plus, Pro and Business share one allowance between ChatGPT
   and Codex, so on those plans the meters count ChatGPT use too and the plan
   reads *Plus · shared with ChatGPT*.
-- **Claude** — appears when Claude Code has a plan or limits. An expired
-  sign-in still appears, labeled *Sign-in expired*, with the collector's hint
-  to run `claude auth login`.
+- **Claude** — appears when Claude Code has a plan or limits. The collector
+  asks Anthropic's OAuth usage endpoint directly with the saved sign-in in
+  `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`), falling back to
+  `omarchy-agent-usage-claude`. An expired sign-in still appears, labeled
+  *Sign-in expired* or *Limits paused*, with the collector's hint.
 - **Antigravity** — appears when Google Antigravity (IDE, Desktop App or CLI)
   is running or has a saved OAuth sign-in on this machine.
 
@@ -145,9 +147,10 @@ widget treats one as a credential, not a setting.
 From the panel: open Agent Meters, click the gear, and set the key there (the
 OpenRouter block on the settings view's Advanced tab). The field is masked
 (the eye button reveals it), Enter or the check button stores it, Esc cancels.
-The status then says *Management key: set (Secret Service)* or *set (file)*,
-and a trash button removes it. The key never goes into the widget's settings;
-it is handed to the helper below on stdin and the field is cleared.
+The status then says *Management key: set (Secret Service) · Verified · 6 keys*
+(or names the error when the account cannot be read) or *set (file)*, and a
+trash button removes it. The key never goes into the widget's settings; it is
+handed to the helper below on stdin and the field is cleared.
 
 The same thing from a terminal:
 
@@ -219,12 +222,12 @@ used at all. The collector reads `GET /api/v1/keys` (enabled, unexpired keys,
   last good numbers with the error and **does not fall back to the inference
   key**; fix or remove the management key.
 
-The Advanced tab shows *Management key: set (Secret
-Service | file | env)* or *not set*. The key button sets or changes it (a
-masked field; Esc cancels) and the trash button removes it; the key is never
-shown again and is not a setting. When the key comes from
-`OPENROUTER_MANAGEMENT_KEY`, the panel says so and leaves it to the
-environment.
+The Advanced tab shows *Management key: set (Secret Service | file | env) ·
+Verified · N keys* or the reason it could not read the account, or *not set*.
+The key button sets or changes it (a masked field; Esc cancels) and the trash
+button removes it; the key is never shown again and is not a setting. When the
+key comes from `OPENROUTER_MANAGEMENT_KEY`, the panel says so and leaves it to
+the environment.
 
 ### OpenCode
 
@@ -292,18 +295,40 @@ An API-key sign-in has no plan limits and stays out of the bar. Run
 
 ### Claude
 
-Claude uses `omarchy-agent-usage-claude`, the same collector as Omarchy's
-built-in Agents panel, so the widget inherits Anthropic's OAuth probe, its
-short-lived cache and its account selection:
+Claude's limits come from the same OAuth usage endpoint Claude Code's `/usage`
+uses, with Omarchy's collector as the fallback:
 
-- **Session (5-hour)**
-- **Weekly (7-day)**
-- **Fable weekly** — the model-scoped allowance that only Fable spends
-  against, shown as its own bar and row.
+```text
+GET https://api.anthropic.com/api/oauth/usage
+```
 
-An expired sign-in keeps the agent in the bar with *Sign-in expired* and the
-collector's `claude auth login` hint (preserving previous limits marked stale).
-A machine with several Claude accounts uses the active account's numbers.
+The saved sign-in is read from `<CLAUDE_CONFIG_DIR or ~/.claude>/.credentials.json`,
+used only in that request's `Authorization` header, and never renewed or written
+back (Claude Code's refresh tokens are single-use). When it is missing, expired
+or the request fails, the collector falls back to
+`omarchy-agent-usage-claude --limits-only` and
+`~/.local/state/omarchy/agents/usage/claude.json`. The plan label comes from
+Claude Code's profile (`~/.claude.json` / `CLAUDE_CONFIG_DIR`) or the
+credentials (`Max 5x`, `Pro`, `Team 5x`, …).
+
+- **Session (5-hour)** and **Weekly (7-day)**.
+- **Model-scoped allowances** — any model's own allowance the endpoint reports
+  in its `limits[]` array or legacy `seven_day_<model>` buckets, each as its
+  own meter and row (for example **Fable Weekly**, **Opus 5 (1M context)
+  Session**, **Sonnet Weekly**).
+- **Today's activity** — typed prompts and assistant tokens from Claude Code's
+  transcripts under `~/.claude/projects/**/*.jsonl`. Tool results, subagent
+  tasks, meta lines, compaction summaries and local commands such as `/clear`
+  are not prompts; replies are counted once across resumed transcripts. The
+  scan is incremental and cached in `~/.cache/agent-meters/claude-activity.json`
+  with offsets, counts and 64-bit hashes only — no prompt text. Omarchy's
+  record activity is used when it has counts.
+
+Sign-in states stay visible in the bar with the last numbers marked stale:
+*Limits paused* (the access token lapsed but can still be refreshed by Claude
+Code), *Sign-in expired* (run `claude auth login`), and *Waiting for auth*
+when `~/.claude` exists without a sign-in. A machine with several Claude
+accounts can still use Omarchy's active account selection through the fallback.
 
 ### Antigravity
 
@@ -341,7 +366,7 @@ source, and the collector normalizes them into the same shape:
 | OpenCode | Direct: `opencode.db` sign-in → `opencode.ai/zen/go/v1/usage` + Console budgets; fallback: `opencode api --standalone GET /api/experimental/usage/limits` (and plain `api` only if `opencode service status` reports it running) |
 | Grok | Direct: `~/.grok/auth.json` → `cli-chat-proxy.grok.com/v1/billing?format=credits` (tier/version from newest log line); fallback: `scripts/grok.js` over `~/.grok`, Grok Bot cache, Omarchy `grok.json` |
 | Codex | Direct: `$CODEX_HOME/auth.json` → `chatgpt.com/backend-api/wham/usage`; fallback: `omarchy-agent-usage-codex --limits-only` and `~/.local/state/omarchy/agents/usage/codex.json` |
-| Claude | `omarchy-agent-usage-claude --limits-only`, falling back to `~/.local/state/omarchy/agents/usage/claude.json` |
+| Claude | Direct: `<CLAUDE_CONFIG_DIR or ~/.claude>/.credentials.json` → `api.anthropic.com/api/oauth/usage`, activity from `projects/**/*.jsonl`; fallback: `omarchy-agent-usage-claude --limits-only` and `~/.local/state/omarchy/agents/usage/claude.json` |
 | Antigravity | Local `language_server` loopback Connect-RPC → read-only OAuth (`secret-tool` / `antigravity-oauth-token` / `oauth_creds.json`) against `daily-cloudcode-pa.googleapis.com` → `agy -p /usage` when *Limits paused* (≤ once per 10 min) |
 
 Schedule and caching:
@@ -363,9 +388,10 @@ Schedule and caching:
   expired read keeps previous limits marked stale. One endpoint being down
   never blanks the other agents.
 
-Claude and Codex collectors are invoked from the login-shell PATH. Set
-`nodeCommand`, `opencodeCommand`, `codexCommand` or `claudeCommand` if your
-shell needs an absolute path.
+Claude asks Anthropic directly when its saved sign-in is usable and falls back
+to `claudeCommand` when it is not; Codex asks its client config (`codexCommand`
+when its collector is used). Set `nodeCommand`, `opencodeCommand`,
+`codexCommand` or `claudeCommand` if your shell needs an absolute path.
 
 ## Colors and thresholds
 
@@ -461,7 +487,7 @@ cached. If the bar keeps showing an older build — most often after changing
     (`opencode auth list`);
   - Grok CLI with an existing login and at least one session;
   - Codex CLI signed in to a subscription plan (`codex login`);
-  - Claude Code signed in (`omarchy agent account list claude`);
+  - Claude Code signed in (`claude auth login`, or `omarchy agent account list claude`);
   - Google Antigravity (IDE, Desktop App or `agy` CLI) running or signed in.
 
 No elevated privileges, no extra services and no daemon of its own.
@@ -506,9 +532,9 @@ The panel's settings view (the gear in the panel) has five tabs:
 | Tab | What it holds |
 | --- | --- |
 | **General** | Bar style (Bars, Text, Marks), the refresh interval, the local-activity line |
-| **Agents** | Every detected agent with its show switch (bar order is changed by dragging an agent's row in the main list) |
-| **Thresholds** | The mode (How full they are / Their pace); the warning/critical sliders in static mode, or the pace sliders in dynamic mode; the warning and critical colors; a live preview |
-| **Advanced** | The OpenRouter management key and account view (`openrouterKeyRows`, `openrouterAverageMonths`), the optional paths and commands (Grok home, Grok Bot cache, Antigravity home, OpenCode auth file, Node, OpenCode, Codex, Claude), and a cache row (path, clear cache, refresh) |
+| **Agents** | Every detected agent with a drag handle and show switch, plus **Reset Order** (bar order can also be changed by dragging in the main panel) |
+| **Thresholds** | The mode (**Their pace**, the default, or **How full they are**); the pace or warning/critical sliders; the warning and critical colors (**Use Default** clears them); a live preview |
+| **Advanced** | The OpenRouter management key and account view (`openrouterKeyRows`, `openrouterAverageMonths`), the optional paths and commands (Grok home, Grok Bot cache, Antigravity home, OpenCode auth file, Node, OpenCode, Codex, Claude) with a folder/file picker, and a cache row (path, open cache folder, clear cache, refresh) |
 | **About** | Plugin name and version, homepage, cache path, license and the read-status line |
 
 ![The panel's Thresholds tab: pace mode, the four pace sliders, colors and a live preview](screenshots/settings.png)
@@ -557,7 +583,14 @@ The dynamic-threshold keys are:
 | `paceLockTimePercent` | `15` | Last share of a window's time over which the color holds (0–50) |
 
 The Agents tab's switches are the same `show<Agent>` keys, written with
-`--json` so `shell.json` stores real booleans.
+`--json` so `shell.json` stores real booleans. Dragging a row's `⠿` handle
+reorders the saved `providerOrder`; **Reset Order** clears it back to the
+default order.
+
+Each color field accepts a hex value; **Use Default** (the trash button) clears
+it to the theme's warning or urgent color. Path fields have a folder/file
+picker button when `zenity` or `kdialog` is available; typing a path and
+pressing Enter works without them.
 
 The OpenRouter management key is **not** a setting and never goes into
 `shell.json`; set it from the Advanced tab or with
@@ -587,22 +620,27 @@ at once and asks analytics for the new window on the next allowed refresh.
   `config.toml` (read-only), OpenCode's `opencode.db` (read-only via `sqlite3`)
   and local CLI fallback, Antigravity's running `language_server` on
   `127.0.0.1` and read-only OAuth store (`secret-tool` /
-  `antigravity-oauth-token` / `oauth_creds.json`), and Omarchy's usage records.
+  `antigravity-oauth-token` / `oauth_creds.json`), Claude Code's saved sign-in
+  (`<CLAUDE_CONFIG_DIR or ~/.claude>/.credentials.json`, read-only) and
+  `~/.claude.json`, Claude Code's transcript files (`projects/**/*.jsonl`, read
+  locally only for typed-prompt and token counts), and Omarchy's usage records.
 - **Network reads by this plugin:** every authenticated HTTPS request is
   checked against a fixed exact-host allowlist (`openrouter.ai`,
-  `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
+  `api.anthropic.com`, `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
   `daily-cloudcode-pa.googleapis.com`) and refused for any other host. Saved
-  agent sign-ins are strictly read-only and are never renewed. Claude's OAuth
-  probe and Codex's fallback app-server RPC are performed by Omarchy's own
-  collectors.
-- **Cache:** `~/.cache/agent-meters/usage.json` in a mode-`0700` directory,
-  written `0600`. It holds displayed numbers, reset times, window lengths and
-  reading times, the pre-lock pace readings, the masked OpenRouter key label,
-  and the OpenRouter cycle history and analytics average. With a management
-  key it also holds the per-key rows (key names, spend, limits). No prompts,
-  responses, session text, tokens or keys. The only identity it holds is the
-  OpenCode workspace name shown as that agent's tier (and, with a management
-  key, the listed OpenRouter key names). Delete it at any time.
+  agent sign-ins are strictly read-only and are never renewed. Codex's fallback
+  app-server RPC and Claude's fallback are performed by Omarchy's collectors.
+- **Cache:** `~/.cache/agent-meters/usage.json` and
+  `~/.cache/agent-meters/claude-activity.json` in a mode-`0700` directory,
+  written `0600`. `usage.json` holds displayed numbers, reset times, window
+  lengths and reading times, the pre-lock pace readings, the masked OpenRouter
+  key label, and the OpenRouter cycle history and analytics average. With a
+  management key it also holds the per-key rows (key names, spend, limits).
+  `claude-activity.json` holds only transcript offsets, counts and 64-bit
+  hashes of message/prompt ids for today. No prompts, responses, session text,
+  tokens or keys. The only identity it holds is the OpenCode workspace name
+  shown as that agent's tier (and, with a management key, the listed OpenRouter
+  key names). Delete it at any time.
 - **Untrusted text:** every string from a file or network is neutralized before
   display (markup and control characters are stripped, and collector stderr is
   scrubbed of key-shaped strings), percentages are clamped to 0–100, and
@@ -620,7 +658,7 @@ See `SECURITY.md` for reporting and the full data-flow notes.
 ## Troubleshooting
 
 **No agents in the bar.** Run `omarchy-shell agent-meters text`. If it prints
-`no agents`, none of the five sources is configured on this machine. The
+`no agents`, none of the six sources is configured on this machine. The
 panel's empty state names the sign-in paths. If it lists agents but the bar is
 empty, check the show switches — the hero reports hidden agents.
 
@@ -632,12 +670,15 @@ empty, check the show switches — the hero reports hidden agents.
 | OpenCode | `opencode auth list`; `opencode api GET /api/experimental/usage/limits` answers |
 | Grok | `~/.grok/logs/unified.jsonl` exists; run `grok` once and open `/usage` |
 | Codex | `codex login`; an API-key sign-in intentionally has no plan limits |
-| Claude | `omarchy agent account list claude`; run `claude auth login` if expired |
+| Claude | `claude auth login` / `~/.claude/.credentials.json`; `omarchy agent account list claude` for multi-account fallback |
 | Antigravity | Open Antigravity or sign in with `agy` / `antigravity`; set `antigravityHome` if credentials live outside `~/.gemini/antigravity*` |
 
-**Claude says "Sign-in expired".** Run `claude auth login` (or start Claude
-Code) and refresh. The agent stays visible so the meters return as soon as the
-sign-in is fixed.
+**Claude says "Sign-in expired" or "Limits paused".** Run `claude auth login`
+(or start Claude Code, which renews its own sign-in). *Limits paused* means
+the access token lapsed but can still be refreshed by starting Claude Code;
+*Sign-in expired* needs a new sign-in. The agent stays visible so the meters
+return as soon as the sign-in is fixed. If the direct read cannot be used, the
+collector falls back to Omarchy's Claude record.
 
 **Grok Bot shows an em dash or "stale reading".** Its cached reading has
 expired. Open the Grok Bot desktop app to refresh it.
@@ -735,9 +776,9 @@ node scripts/test-collect.js
 The tests are offline: `test-model.js` covers parsing, window/state math,
 pace thresholds and locks, OpenRouter cycle history, ordering, switches and
 cache round-trips; `test-collect.js` drives the collector with fake `opencode`,
-`claude`, `codex` and `secret-tool` binaries, a temporary HOME, and OpenRouter
-answered by `scripts/test-https-stub.js` (preloaded with `node -r`), so CI
-needs no real account and no network.
+`claude`, `codex` and `secret-tool` binaries, a temporary HOME, and OpenRouter/
+Anthropic answered by `scripts/test-https-stub.js` (preloaded with `node -r`),
+so CI needs no real account and no network.
 
 Layout:
 
@@ -748,6 +789,7 @@ ProviderMark.qml       resolves and themes marks/<Provider>Mark.qml
 Model.js               pure parsing, windows, pace, state, cache, poll coordination
 marks/                 monochrome vector marks (OpenRouter, OpenCode, Grok, Codex, Claude, Antigravity)
 scripts/collect.js     one collector, six provider sources (direct-first + fallbacks)
+scripts/claude.js      Claude OAuth probe, model-scoped allowances, transcript activity cache
 scripts/grok.js        Grok log/session/Bot reader
 scripts/antigravity.js Antigravity local server, Cloud Code OAuth and agy CLI collector
 scripts/set-management-key.sh  store/remove the OpenRouter management key (stdin only)
@@ -770,13 +812,14 @@ This repository ships one installer and no screenshot or demo-capture script.
 - **Local executables.** Runtime reads use only `node`, `sqlite3`, `ps`,
   `opencode`, `agy` (only when Antigravity's sign-in is lapsed & renewable),
   `omarchy-agent-usage-claude` and `omarchy-agent-usage-codex` (each
-  configurable), and `secret-tool lookup` (from `libsecret`, 3-second timeout;
-  skipped when not installed), plus the local files described above. The
-  optional `scripts/set-management-key.sh` helper, run only by the user, calls
+  configurable, and Claude still reads its own saved sign-in directly first),
+  and `secret-tool lookup` (from `libsecret`, 3-second timeout; skipped when
+  not installed), plus the local files described above. The optional
+  `scripts/set-management-key.sh` helper, run only by the user, calls
   `secret-tool store|clear` and writes nothing but
   `~/.local/share/agent-meters/openrouter-management-key`.
 - **Network.** Only the fixed HTTPS allowlist (`openrouter.ai`,
-  `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
+  `api.anthropic.com`, `chatgpt.com`, `cli-chat-proxy.grok.com`, `opencode.ai`,
   `daily-cloudcode-pa.googleapis.com`), always with credentials only in an
   HTTPS `Authorization` header, plus loopback `127.0.0.1` Connect-RPC to a
   running local Antigravity `language_server`.
@@ -790,7 +833,7 @@ This repository ships one installer and no screenshot or demo-capture script.
 
 - **Plugin id:** `crueber.agent-meters`
 - **Name:** Agent Meters
-- **Version:** 1.4.0
+- **Version:** 1.5.0
 - **Kind:** `bar-widget` (`Panel.qml`)
 - **Category:** AI
 - **Aliases:** `agent-meters`, `agents`, `ai-agents`, `openrouter`, `opencode`,

@@ -33,9 +33,15 @@ Omarchy marketplace, and review changes like any other shell plugin.
 - `$CODEX_HOME/auth.json` and `config.toml` (read-only: file-stored ChatGPT
   access token and account ID for the direct usage call), and as fallback
   `omarchy-agent-usage-codex` / `~/.local/state/omarchy/agents/usage/codex.json`.
+- Claude Code's saved sign-in (`<CLAUDE_CONFIG_DIR or ~/.claude>/.credentials.json`,
+  read-only: access token, expiry and plan type, never refreshed), its profile
+  (`~/.claude.json` / config dir) for the plan label, and its transcripts
+  (`projects/**/*.jsonl`, read locally only to count typed prompts and
+  assistant tokens; nothing but counts, offsets and hashes is cached).
 - Omarchy's display-ready agent records under
   `~/.local/state/omarchy/agents/usage/`, and the output of
-  `omarchy-agent-usage-claude`.
+  `omarchy-agent-usage-claude` (fallback when the direct Claude read is unusable)
+  and `omarchy-agent-usage-codex`.
 - Google Antigravity: running `language_server` processes via `ps` and Linux
   `/proc` socket inspection (sockets only; loopback `127.0.0.1` Connect-RPC);
   when not running, read-only OAuth credentials from the Secret Service
@@ -45,11 +51,13 @@ Omarchy marketplace, and review changes like any other shell plugin.
   (*Limits paused*), `agy -p /usage --output-format json` in an empty temporary
   directory at most once every 10 minutes.
 
-No prompt text, response text or session content is read into the widget's
-cache or displayed. The only account-level label shown and cached is the
-OpenCode workspace name, displayed as that agent's tier (the plan sits beside
-it, e.g. `workspace · Go`); with a management key, OpenRouter key names, spend
-and limits are cached too (see [Secrets](#secrets)). Saved agent tokens are
+No prompt or response text is written into the widget's cache or displayed.
+Claude Code's transcript lines are read locally in memory only to count typed
+prompts and assistant tokens; the cache stores hashes, offsets and counts.
+The only account-level labels shown and cached are the OpenCode workspace name
+(displayed as that agent's tier, with the plan beside it, e.g. `workspace ·
+Go`), Omarchy's Claude plan label, and — with a management key — OpenRouter key
+names, spend and limits (see [Secrets](#secrets)). Saved agent tokens are
 strictly read-only and are never refreshed or written back.
 
 ## Network access
@@ -64,6 +72,9 @@ default port 443, no userinfo, no redirects) and refused for any other host:
   /api/v1/analytics/query` (at most once per month and averaging window for a
   good answer, at most once a day after a failed one, and never when
   `openrouterAverageMonths` is 0).
+- `https://api.anthropic.com`: `GET /api/oauth/usage` (Claude direct read with
+  the saved Claude Code OAuth token, `anthropic-beta: oauth-2025-04-20`;
+  skipped when the token is expired).
 - `https://chatgpt.com`: `GET /backend-api/wham/usage` (Codex direct read with
   the saved ChatGPT access token).
 - `https://cli-chat-proxy.grok.com`: `GET /v1/billing?format=credits` (Grok
@@ -80,8 +91,8 @@ default port 443, no userinfo, no redirects) and refused for any other host:
 
 Every HTTPS request has a 15-second timeout, a 1 MB response cap, and a 16 KB
 request-body cap (4 KB for OpenRouter analytics), and scrubs credentials from
-any transport error. Claude's OAuth usage probe and Codex's fallback app-server
-RPC are made by Omarchy's own collectors.
+any transport error. Codex's fallback app-server RPC is made by Omarchy's
+collector.
 
 There is no telemetry and no analytics.
 
@@ -91,7 +102,10 @@ There is no telemetry and no analytics.
   written to `shell.json`, or passed on a command line.
 - Saved tokens are re-read at request time and dropped after the request.
 - The cache at `~/.cache/agent-meters/usage.json` (mode `0600` in a mode-`0700`
-  directory) and the non-secret `~/.cache/agent-meters/antigravity-cli.json`
+  directory), the Claude transcript scan at
+  `~/.cache/agent-meters/claude-activity.json` (mode `0600`; only day, file
+  offsets/counts, prompt/reply 64-bit hashes and anonymous counts, never text
+  or token ids), and the non-secret `~/.cache/agent-meters/antigravity-cli.json`
   10-minute cooldown memo (mode `0600`, written atomically) contain only
   displayed numbers, reset times, window lengths, the pace locks (the pre-hold
   reading of each threshold window), the masked OpenRouter key label,
