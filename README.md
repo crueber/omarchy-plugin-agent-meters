@@ -280,8 +280,9 @@ dash.
 
 Grok Bot on its own is enough: without a Grok CLI snapshot, Grok shows **Grok
 Bot weekly** alone (with the plan label from the Bot's reading), without
-fabricating an empty 0% weekly row. A fresh Bot reading also supersedes an
-expired/stale CLI plan snapshot, so an account with just the Bot allowance
+fabricating an empty 0% weekly row. A current or newer Bot reading also
+supersedes an expired/stale CLI plan snapshot or Omarchy record (even after
+Grok Bot's 24-hour cache TTL lapses), so an account with just the Bot allowance
 shows its one bar rather than an old weekly window beside it.
 
 ### Codex

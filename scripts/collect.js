@@ -1065,7 +1065,7 @@ function grokPlanLimit(window) {
 
 // Omarchy's Grok record uses the same display labels ("Weekly", "Monthly",
 // "Grok Bot weekly"). Percent values there are fractions of 1.
-function grokRecordLimit(entry, record) {
+function grokRecordLimit(entry, record, now) {
   const label = plain(entry && entry.label, 60).trim()
   const lower = label.toLowerCase()
   const bot = lower.indexOf('bot') >= 0
@@ -1076,6 +1076,7 @@ function grokRecordLimit(entry, record) {
   const percent = raw === null ? 0 : clamp(raw * (raw <= 1 ? 100 : 1), 0, 100)
   const resetsAt = dateMs(entry && entry.resetsAt)
   const period = grokPeriod(periodType)
+  const elapsed = resetsAt > 0 && now >= resetsAt
   return {
     key: bot ? 'bot' : (monthly ? 'monthly' : 'weekly'),
     label: bot ? 'Grok Bot' : (label || (monthly ? 'Monthly' : 'Weekly')),
@@ -1083,7 +1084,7 @@ function grokRecordLimit(entry, record) {
     detail: bot ? 'Grok Bot weekly' : period.detail,
     percent: percent,
     resetsAt: resetsAt,
-    stale: record && record.limitsStale === true,
+    stale: (record && record.limitsStale === true) || elapsed,
     windowMs: bot ? WEEK_MS : grokPeriodMs(periodType, 0, resetsAt)
   }
 }
@@ -1112,13 +1113,25 @@ async function collectGrok() {
     budgets: []
   }
 
+  const hasBot = !!(botReading && number(botReading.percent) !== null && botReading.hasIncluded !== false)
+  const botLimit = hasBot ? grokBotLimit(botReading, now) : null
   const addBot = function() {
-    if (botReading && number(botReading.percent) !== null && botReading.hasIncluded !== false) {
-      provider.limits.push(grokBotLimit(botReading, now))
+    if (botLimit && !provider.limits.some(function(limit) { return limit && limit.key === 'bot' })) {
+      provider.limits.push(botLimit)
     }
   }
-  const botFresh = !!(botReading && number(botReading.percent) !== null &&
-    botReading.hasIncluded !== false && grokBotLimit(botReading, now).stale !== true)
+  // A Grok Bot reading supersedes an expired/stale CLI plan window whenever
+  // the Bot's own reset window is still active (even if Electron's 24-hour
+  // cache TTL has lapsed) or the Bot reading is newer than the dead CLI
+  // window. An active CLI window always stands alongside the Bot bar.
+  const botActive = !!(botLimit && botLimit.resetsAt > now)
+  const botTime = botLimit ? Math.max(botLimit.readAt || 0, botLimit.resetsAt || 0) : 0
+  const botSupersedes = function(resetsAt, recordedAt) {
+    if (!hasBot) return false
+    if (botActive) return true
+    const itemTime = Math.max(dateMs(resetsAt), dateMs(recordedAt))
+    return botTime > itemTime
+  }
 
   let planWindows = null
   const clientVersion = headerSafe(found.message && found.message.ver)
@@ -1137,11 +1150,12 @@ async function collectGrok() {
     }
   }
 
-  // A fresh Grok Bot reading is the current one-bar allowance for a Grok Bot
-  // plan; do not keep an older expired/stale CLI plan window beside it. An
-  // active CLI window (grandfathered weekly plan, or both unified windows)
-  // still stands alongside the Bot bar.
-  if (botFresh && planWindows) planWindows = planWindows.filter(function(window) { return window.expired !== true })
+  const cliSnapshotAt = direct ? 0 : dateMs(found.message && found.message.ts)
+  if (hasBot && planWindows) {
+    planWindows = planWindows.filter(function(window) {
+      return window.expired !== true || !botSupersedes(window.resetsAt, cliSnapshotAt)
+    })
+  }
 
   if (planWindows && planWindows.length > 0) {
     provider.limits = planWindows.map(grokPlanLimit).filter(Boolean)
@@ -1163,27 +1177,36 @@ async function collectGrok() {
   }
 
   // No direct or log plan window: fall back to Omarchy's record if it has
-  // limits (unless it is a stale snapshot beside a fresh Bot bar), then to
-  // the Grok Bot app's own reading.
-  if (record && Array.isArray(record.limits) && record.limits.length > 0 &&
-      !(botFresh && record.limitsStale === true)) {
-    provider.source = 'omarchy-agent-usage'
-    provider.tier = plain(record.tierLabel, 60) || (botReading ? plain(botReading.plan, 60) : '')
-    provider.status = plain(record.usageStatusText, 120)
-    provider.hint = plain(record.authHelpText, 240)
-    provider.limits = record.limits
+  // non-superseded limits (avoiding a duplicate Bot bar when the local Bot
+  // blob is present), then to the Grok Bot app's own reading.
+  if (record && Array.isArray(record.limits) && record.limits.length > 0) {
+    const recordAt = Math.max(dateMs(record.limitsFetchedAt), dateMs(record.updatedAt))
+    let recordLimits = record.limits
       .filter(function(entry) { return entry && number(entry.percent) !== null })
-      .map(function(entry) { return grokRecordLimit(entry, record) })
-    addBot()
-    provider.activity = activityOf(record)
-    provider.available = provider.limits.length > 0 || provider.tier !== ''
-    return provider
+      .map(function(entry) { return grokRecordLimit(entry, record, now) })
+    if (hasBot) {
+      recordLimits = recordLimits.filter(function(limit) {
+        if (limit.key === 'bot') return false
+        return !(limit.stale === true && botSupersedes(limit.resetsAt, recordAt))
+      })
+    }
+    if (recordLimits.length > 0) {
+      provider.source = 'omarchy-agent-usage'
+      provider.tier = plain(record.tierLabel, 60) || (botReading ? plain(botReading.plan, 60) : '')
+      provider.status = plain(record.usageStatusText, 120)
+      provider.hint = plain(record.authHelpText, 240)
+      provider.limits = recordLimits
+      addBot()
+      provider.activity = activityOf(record)
+      provider.available = provider.limits.length > 0 || provider.tier !== ''
+      return provider
+    }
   }
 
-  if (botReading && number(botReading.percent) !== null && botReading.hasIncluded !== false) {
+  if (botLimit) {
     provider.source = 'grok-bot'
     provider.tier = plain(botReading.plan, 60)
-    provider.limits.push(grokBotLimit(botReading, now))
+    provider.limits.push(botLimit)
     provider.available = true
   }
   return provider

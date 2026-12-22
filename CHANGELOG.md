@@ -11,8 +11,10 @@
   weekly account keeps its **Weekly limit** bar; an account that carries both
   shows both side by side. A unified account with no monthly quota yet stays
   on its 0% weekly window, and Omarchy's record maps `Monthly` and `Weekly`
-  labels without inventing a second bar. A fresh Grok Bot reading supersedes
-  an expired, stale CLI plan window instead of showing both.
+  labels without inventing a second bar. A current or newer Grok Bot reading
+  supersedes an expired, stale CLI plan window or Omarchy record — even after
+  Grok Bot's 24-hour cache TTL lapses — and deduplicates any `Grok Bot` entry
+  already in Omarchy's record.
 
 ## 1.5.0 — 2026-12-20
 

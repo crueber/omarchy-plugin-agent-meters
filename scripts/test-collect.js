@@ -734,6 +734,75 @@ try {
     assert.strictEqual(one.byId.grok.source, 'grok-bot')
     assert.deepStrictEqual(one.byId.grok.limits.map(function(l) { return l.key }), ['bot'],
       'only the current Grok Bot bar remains')
+
+    // Even after Grok Bot's 24-hour cache TTL lapses (stale: true while its
+    // weekly reset is still in the future), an expired CLI log AND a stale
+    // Omarchy record still stay superseded instead of resurrecting a second bar.
+    const ttlBotDir = path.join(tmp, 'bot-ttl-expired')
+    fs.mkdirSync(ttlBotDir, { recursive: true })
+    fs.writeFileSync(path.join(ttlBotDir, 'usage.blob'), JSON.stringify({
+      value: {
+        expiresAtMs: NOW - 4 * 3600000,
+        reading: { readAtMs: NOW - 28 * 3600000, usage: { percentUsed: 84, nextResetMs: later, grokPlanLabel: 'Grok Bot Plan' } }
+      }
+    }))
+    const staleRecHome = path.join(tmp, 'grok-stale-record-home')
+    fs.mkdirSync(path.join(staleRecHome, '.local/state/omarchy/agents/usage'), { recursive: true })
+    fs.writeFileSync(path.join(staleRecHome, '.local/state/omarchy/agents/usage/grok.json'), JSON.stringify({
+      tierLabel: 'SuperGrok',
+      updatedAt: new Date(NOW - 30 * DAY_MS).toISOString(),
+      limitsFetchedAt: NOW - 30 * DAY_MS,
+      limitsStale: true,
+      limits: [{ label: 'Weekly', percent: 0.02, resetsAt: new Date(NOW - 25 * DAY_MS).toISOString() }]
+    }))
+    const ttlEnv = {
+      HOME: staleRecHome,
+      XDG_STATE_HOME: path.join(staleRecHome, '.local/state'),
+      XDG_CONFIG_HOME: path.join(staleRecHome, '.config'),
+      XDG_DATA_HOME: path.join(staleRecHome, '.local/share'),
+      XDG_CACHE_HOME: path.join(staleRecHome, '.cache')
+    }
+    const ttlOnly = run({ botHome: ttlBotDir, grokHome: staleGrok, env: ttlEnv })
+    assert.strictEqual(ttlOnly.byId.grok.source, 'grok-bot')
+    assert.strictEqual(ttlOnly.byId.grok.tier, 'Grok Bot Plan')
+    assert.deepStrictEqual(ttlOnly.byId.grok.limits.map(function(l) { return l.key }), ['bot'],
+      'TTL-expired Bot still suppresses expired CLI log and stale Omarchy record')
+    assert.strictEqual(ttlOnly.byId.grok.limits[0].stale, true, 'Bot reading itself stays marked stale')
+
+    // Even after the Bot's own weekly window elapses, it still supersedes an
+    // older expired CLI snapshot and stale Omarchy record.
+    const elapsedBotDir = path.join(tmp, 'bot-elapsed-newer')
+    fs.mkdirSync(elapsedBotDir, { recursive: true })
+    fs.writeFileSync(path.join(elapsedBotDir, 'usage.blob'), JSON.stringify({
+      value: {
+        expiresAtMs: NOW - 2 * DAY_MS,
+        reading: { readAtMs: NOW - 3 * DAY_MS, usage: { percentUsed: 84, nextResetMs: NOW - DAY_MS, grokPlanLabel: 'Grok Bot Plan' } }
+      }
+    }))
+    const elapsedOnly = run({ botHome: elapsedBotDir, grokHome: staleGrok, env: ttlEnv })
+    assert.strictEqual(elapsedOnly.byId.grok.source, 'grok-bot')
+    assert.deepStrictEqual(elapsedOnly.byId.grok.limits.map(function(l) { return l.key }), ['bot'],
+      'newer elapsed Bot still suppresses an older expired CLI window')
+
+    // An active CLI window still stands alongside a TTL-expired Bot bar.
+    const activeGrok = path.join(tmp, 'grok-active-log')
+    fs.mkdirSync(path.join(activeGrok, 'logs'), { recursive: true })
+    fs.writeFileSync(path.join(activeGrok, 'logs', 'unified.jsonl'), JSON.stringify({
+      msg: 'billing: fetched credits config',
+      ver: '1.0.77',
+      ts: new Date(NOW - 3600000).toISOString(),
+      ctx: {
+        subscriptionTier: 'SuperGrok',
+        config: {
+          creditUsagePercent: 15,
+          currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: new Date(later).toISOString() }
+        }
+      }
+    }) + '\n')
+    const bothActive = run({ botHome: ttlBotDir, grokHome: activeGrok })
+    assert.strictEqual(bothActive.byId.grok.source, 'grok-log')
+    assert.deepStrictEqual(bothActive.byId.grok.limits.map(function(l) { return l.key }), ['weekly', 'bot'],
+      'active CLI window stays beside the Bot bar')
   })
 
   test('Codex direct-first reads chatgpt.com/backend-api/wham/usage with parity and falls back when expired', function() {
@@ -1033,6 +1102,30 @@ JSON`)
     assert.strictEqual(grok.limits[0].detail, 'Monthly limit')
     assert.strictEqual(grok.limits[0].percent, 25)
     assert.strictEqual(grok.limits[0].short, 'mo')
+
+    // When Omarchy's record already includes Grok Bot weekly alongside a local
+    // Bot blob, the Bot row is deduplicated rather than shown twice.
+    const dupBotDir = path.join(tmp, 'grok-record-dup-bot')
+    fs.mkdirSync(dupBotDir, { recursive: true })
+    const botReset = Math.max(Date.now(), NOW) + 4 * DAY_MS
+    fs.writeFileSync(path.join(dupBotDir, 'usage.blob'), JSON.stringify({
+      value: { expiresAtMs: botReset, reading: { readAtMs: NOW - 120000, usage: { percentUsed: 61, nextResetMs: botReset, grokPlanLabel: 'Grok Bot Plan' } } }
+    }))
+    fs.writeFileSync(path.join(empty, '.local/state/omarchy/agents/usage/grok.json'), JSON.stringify({
+      tierLabel: 'SuperGrok',
+      limits: [
+        { label: 'Monthly', percent: 0.25, resetsAt: new Date(NOW + 10 * DAY_MS).toISOString() },
+        { label: 'Grok Bot weekly', percent: 0.55, resetsAt: new Date(botReset).toISOString() }
+      ]
+    }))
+    const dedup = run({
+      env: { HOME: empty, XDG_STATE_HOME: path.join(empty, '.local/state'), XDG_CONFIG_HOME: path.join(empty, '.config'), XDG_DATA_HOME: path.join(empty, '.local/share'), XDG_CACHE_HOME: path.join(empty, '.cache') },
+      grokHome: gHome, botHome: dupBotDir
+    }).byId.grok
+    assert.deepStrictEqual(dedup.limits.map(function(l) { return l.key }), ['monthly', 'bot'],
+      'Bot bar from Omarchy record is not duplicated beside local Bot blob')
+    assert.strictEqual(dedup.limits[1].percent, 61, 'local Bot blob wins with its own reading')
+    assert.strictEqual(dedup.limits[1].readAt, NOW - 120000)
   })
 
   test('OpenCode uses --standalone first, checks service status before plain api, and supports direct SQLite reads', function() {
