@@ -713,6 +713,35 @@ try {
     assert.strictEqual(grok.limits[0].windowMs, WEEK_MS, 'Grok Bot is weekly')
     assert.strictEqual(grok.limits[0].readAt, NOW - 60000, 'the Bot reading\'s own time, not the CLI snapshot\'s')
 
+    // Current Grok Bot builds write digest-framed .kblob files: a JSON key
+    // line, then a newline, then the value document. Only the weekly-usage
+    // cache key is considered, even if another slice has a usage-shaped value.
+    const framedBotDir = path.join(tmp, 'bot-framed')
+    fs.mkdirSync(framedBotDir, { recursive: true })
+    fs.writeFileSync(path.join(framedBotDir, 'weekly.kblob'),
+      JSON.stringify('sand.client.slice.account.google-oauth2%7Cuser_1.weekly-usage.cache') + '\n' +
+      JSON.stringify({
+        schemaVersion: 3,
+        value: {
+          kind: 'present',
+          expiresAtMs: later + 86400000,
+          reading: { readAtMs: NOW - 5000, usage: { percentUsed: 7, nextResetMs: later, grokPlanLabel: 'Grok Bot Plan' } }
+        }
+      }))
+    fs.writeFileSync(path.join(framedBotDir, 'other.kblob'),
+      JSON.stringify('sand.client.slice.account.google-oauth2%7Cuser_1.transcript.replicas.abc') + '\n' +
+      JSON.stringify({
+        schemaVersion: 3,
+        value: { reading: { readAtMs: NOW, usage: { percentUsed: 99, nextResetMs: later, grokPlanLabel: 'Wrong' } } }
+      }))
+    const framed = run({ botHome: framedBotDir }).byId.grok
+    assert.strictEqual(framed.source, 'grok-bot')
+    assert.strictEqual(framed.tier, 'Grok Bot Plan')
+    assert.deepStrictEqual(framed.limits.map(function(l) { return l.key }), ['bot'])
+    assert.strictEqual(framed.limits[0].percent, 7, 'reads the .kblob weekly-usage.cache value')
+    assert.strictEqual(framed.limits[0].stale, false)
+    assert.strictEqual(framed.limits[0].readAt, NOW - 5000)
+
     // A stale, expired CLI plan snapshot from an older entitlement does not
     // add a second bar beside the fresh Bot allowance.
     const staleGrok = path.join(tmp, 'grok-stale-log')
@@ -734,6 +763,10 @@ try {
     assert.strictEqual(one.byId.grok.source, 'grok-bot')
     assert.deepStrictEqual(one.byId.grok.limits.map(function(l) { return l.key }), ['bot'],
       'only the current Grok Bot bar remains')
+    const oneFramed = run({ botHome: framedBotDir, grokHome: staleGrok })
+    assert.strictEqual(oneFramed.byId.grok.source, 'grok-bot')
+    assert.deepStrictEqual(oneFramed.byId.grok.limits.map(function(l) { return l.key }), ['bot'],
+      'a .kblob Bot reading also supersedes the expired CLI window')
 
     // Even after Grok Bot's 24-hour cache TTL lapses (stale: true while its
     // weekly reset is still in the future), an expired CLI log AND a stale

@@ -273,10 +273,12 @@ labels map to one bar each). Per-turn ledgers under
 `~/.grok/sessions/<workspace>/<session>/usage.json` supply local activity.
 
 **Grok Bot** has a separate weekly allowance. Its desktop app caches the reading
-under `~/.config/Grok Bot/sand-client-persistence/*.blob`; the widget reads the
-newest small JSON blob for `percentUsed` and `nextResetMs`. Open Grok Bot to
-refresh that cache. A Bot reading past its expiry is shown as stale with an em
-dash.
+under `~/.config/Grok Bot/sand-client-persistence/`: older builds write a small
+`<key>.blob` JSON document and current builds write a digest-framed
+`<digest>.kblob` whose first line is the JSON key (`…weekly-usage.cache`) and
+whose remaining text is that same JSON value. The widget reads the newest small
+weekly-usage cache for `percentUsed` and `nextResetMs`. Open Grok Bot to refresh
+that cache. A Bot reading past its expiry is shown as stale with an em dash.
 
 Grok Bot on its own is enough: without a Grok CLI snapshot, Grok shows **Grok
 Bot weekly** alone (with the plan label from the Bot's reading), without

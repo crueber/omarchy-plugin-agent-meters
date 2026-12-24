@@ -224,8 +224,32 @@ function parseConfig(message, nowMs) {
 
 // Grok Bot keeps its own weekly allowance, separate from the Grok plan pool.
 // The desktop app caches the `bot.usage` reading under its Electron
-// persistence directory. Read the newest small JSON blob that carries
-// percentUsed/nextResetMs; never touch the browser session or any token.
+// persistence directory. Older builds store it as a small `<key>.blob` JSON
+// document; current builds use `<digest>.kblob`, a JSON key line followed by
+// the same JSON value. Read the newest small weekly-usage cache carrying
+// percentUsed/nextResetMs; never touch transcripts, the browser session or
+// any token.
+function parseBotBlob(name, raw) {
+  if (name.endsWith('.kblob')) {
+    const nl = raw.indexOf('\n')
+    if (nl < 0) return null
+    let key
+    try {
+      key = JSON.parse(raw.slice(0, nl))
+    } catch (e) {
+      return null
+    }
+    if (typeof key !== 'string' || !key.startsWith('sand.')) return null
+    if (!key.endsWith('.weekly-usage.cache')) return null
+    raw = raw.slice(nl + 1)
+  }
+  try {
+    return JSON.parse(raw)
+  } catch (e) {
+    return null
+  }
+}
+
 function readBotUsage(root) {
   if (!root) return null
   let names
@@ -237,7 +261,7 @@ function readBotUsage(root) {
 
   let best = null
   for (const name of names) {
-    if (!name.endsWith('.blob')) continue
+    if (!name.endsWith('.blob') && !name.endsWith('.kblob')) continue
     const file = path.join(root, name)
     let stat
     try {
@@ -247,12 +271,14 @@ function readBotUsage(root) {
     }
     if (!stat.isFile() || stat.size > 65536) continue
 
-    let doc
+    let raw
     try {
-      doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+      raw = fs.readFileSync(file, 'utf8')
     } catch (e) {
       continue
     }
+    const doc = parseBotBlob(name, raw)
+    if (!doc) continue
 
     const reading = doc && doc.value && doc.value.reading
     const usage = reading && reading.usage

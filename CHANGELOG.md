@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Grok Bot's current persistence format.** Grok Bot 1.15+ writes each cache
+  entry as a digest-framed `*.kblob` (a JSON key line followed by the JSON
+  value) instead of a plain `*.blob`, so the collector now reads both and only
+  accepts the `…weekly-usage.cache` slice. Without this a running Grok Bot was
+  invisible and an old expired CLI weekly reading stayed shown as stale.
 - **Grok's latest unified-billing usage bar.** The collector now reads the
   current Grok billing shape: the credits endpoint's included-usage window
   (`Weekly` or `Monthly`, or absent on a unified-billing account) plus the
